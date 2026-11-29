@@ -70,4 +70,4 @@ python3 -B -m unittest discover -s tests -v
 python3 -B plugins/wp-workbench/scripts/check_package.py .
 ```
 
-MIT licensed. Selected Pirategoat guidance is adapted from pinned commit `09e7cbf3d23b50954ad4abbd26fe1c4ab534d559`; its full license and file-by-file attribution are retained. Figma, Woo-specific components, unrelated commands, external model cross-validation and mutation-testing automation are excluded from v1.
+MIT licensed. Selected Pirategoat guidance is adapted from pinned commit `09e7cbf3d23b50954ad4abbd26fe1c4ab534d559`; its copyright notice and full MIT license are retained. Figma, Woo-specific components, unrelated commands, external model cross-validation and mutation-testing automation are excluded from v1.
