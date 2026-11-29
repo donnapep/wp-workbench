@@ -1,0 +1,28 @@
+{
+  "name": "wp-workbench",
+  "version": "0.1.0",
+  "description": "Independent development, specialist review and testing for WordPress plugins.",
+  "author": {
+    "name": "Donna",
+    "url": "https://github.com/donnapep"
+  },
+  "homepage": "https://github.com/donnapep/wp-workbench",
+  "repository": "https://github.com/donnapep/wp-workbench",
+  "license": "MIT",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "WP Workbench",
+    "shortDescription": "Develop, review and test WordPress plugins",
+    "developerName": "Donna",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/donnapep/wp-workbench",
+    "defaultPrompt": [
+      "Use $wp-workbench:work-on for the supplied task.",
+      "Use $wp-workbench:review for this branch or PR."
+    ]
+  }
+}

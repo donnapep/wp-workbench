@@ -1,0 +1,155 @@
+{
+  "security": {
+    "guidance": "security.md",
+    "signals": [
+      "\\.(php|[jt]sx?|py|sh)$",
+      "\\.github/|Dockerfile"
+    ],
+    "baseline": false
+  },
+  "architecture": {
+    "guidance": "architecture.md",
+    "signals": [],
+    "baseline": true
+  },
+  "wordpress-architecture": {
+    "guidance": "wordpress-architecture.md",
+    "signals": [
+      "\\.php$",
+      "block\\.json|theme\\.json"
+    ],
+    "baseline": false
+  },
+  "ecosystem-integration": {
+    "guidance": "ecosystem-integration.md",
+    "signals": [
+      "\\.php$",
+      "block\\.json|composer\\.json|package\\.json"
+    ],
+    "baseline": false
+  },
+  "performance": {
+    "guidance": "performance.md",
+    "signals": [
+      "\\.(php|[jt]sx?|sql|py)$"
+    ],
+    "baseline": false
+  },
+  "php-tests": {
+    "guidance": "php-tests.md",
+    "signals": [
+      "\\.php$",
+      "phpunit|phpcs|composer\\.json"
+    ],
+    "baseline": false
+  },
+  "js-tests": {
+    "guidance": "js-tests.md",
+    "signals": [
+      "\\.[jt]sx?$",
+      "jest|vitest|package\\.json"
+    ],
+    "baseline": false
+  },
+  "e2e-tests": {
+    "guidance": "e2e-tests.md",
+    "signals": [
+      "e2e|playwright|cypress",
+      "\\.(jsx|tsx|html|css|scss)$"
+    ],
+    "baseline": false
+  },
+  "existing-patterns": {
+    "guidance": "existing-patterns.md",
+    "signals": [],
+    "baseline": true
+  },
+  "dead-code": {
+    "guidance": "dead-code.md",
+    "signals": [
+      "\\.(php|[jt]sx?|py)$"
+    ],
+    "baseline": false
+  },
+  "history-insights": {
+    "guidance": "history-insights.md",
+    "signals": [
+      "\\.(php|[jt]sx?|py|sql)$"
+    ],
+    "baseline": false
+  },
+  "accessibility": {
+    "guidance": "accessibility.md",
+    "signals": [
+      "\\.(jsx|tsx|html|css|scss|php)$",
+      "block\\.json"
+    ],
+    "baseline": false
+  },
+  "reliability": {
+    "guidance": "reliability.md",
+    "signals": [],
+    "baseline": true
+  },
+  "api-contracts": {
+    "guidance": "api-contracts.md",
+    "signals": [
+      "\\.(php|[jt]sx?|py)$",
+      "schema|api|rest"
+    ],
+    "baseline": false
+  },
+  "privacy": {
+    "guidance": "privacy.md",
+    "signals": [
+      "\\.(php|[jt]sx?|py|sql)$"
+    ],
+    "baseline": false
+  },
+  "concurrency": {
+    "guidance": "concurrency.md",
+    "signals": [
+      "\\.(php|[jt]sx?|py|sql)$"
+    ],
+    "baseline": false
+  },
+  "clarity": {
+    "guidance": "clarity.md",
+    "signals": [],
+    "baseline": true
+  },
+  "documentation-drift": {
+    "guidance": "documentation-drift.md",
+    "signals": [
+      "."
+    ],
+    "baseline": false
+  },
+  "toolchains": {
+    "guidance": "toolchains.md",
+    "signals": [
+      "(^|/)(package.*json|composer.*json|Dockerfile|Makefile|.*lock)$",
+      "\\.github/|config|\\.ya?ml$|\\.toml$|\\.neon$"
+    ],
+    "baseline": false
+  },
+  "reference-integrity": {
+    "guidance": "reference-integrity.md",
+    "signals": [
+      "\\.(md|json|ya?ml|toml|php|[jt]sx?|py)$"
+    ],
+    "baseline": false
+  },
+  "simplification": {
+    "guidance": "simplification.md",
+    "signals": [
+      "\\.(php|[jt]sx?|py)$"
+    ],
+    "baseline": false
+  },
+  "fundamental-approach": {
+    "guidance": "fundamental-approach.md",
+    "signals": [],
+    "baseline": true
+  }
+}

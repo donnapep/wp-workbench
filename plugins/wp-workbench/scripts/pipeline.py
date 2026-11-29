@@ -1,0 +1,1126 @@
+"""WP Workbench procedural ledger. It does not launch agents or publish PRs."""
+
+import argparse
+import contextlib
+import copy
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import uuid
+from urllib.parse import urlparse
+
+from runtime import state_root, configuration, discover_repository, PLUGIN_ROOT
+import budget as rounds
+import reviews
+
+ROOT = state_root()
+ROLES = {"development": ("gpt-6.2-sol", "high"),
+         "review": ("gpt-6.2-astra", "high"), "testing": ("gpt-6.2-sol", "medium")}
+CAPABILITIES = ("delegation", "independent_contexts")
+SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+IDENT = re.compile(r"[a-zA-Z0-9_-]{1,80}\Z")
+
+
+class Stop(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Stop(message)
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False).encode()).hexdigest()
+
+
+def private_dir(path):
+    require(not path.is_symlink(), f"Refusing symlink directory: {path}")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.chmod(0o700)
+
+
+def atomic(path, value):
+    private_dir(path.parent)
+    fd, temp = tempfile.mkstemp(prefix=".write-", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as stream:
+            json.dump(value, stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text())
+
+
+def git(checkout, *args):
+    result = subprocess.run(["git", "-C", str(checkout), *args],
+                            capture_output=True, text=True)
+    require(result.returncode == 0, f"Git inspection failed: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def snapshot(checkout):
+    checkout = Path(checkout).resolve(strict=True)
+    top = Path(git(checkout, "rev-parse", "--show-toplevel")).resolve()
+    require(top == checkout, "Checkout must be the exact Git worktree root")
+    common = Path(git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+    return {"checkout": str(checkout), "common": str(common),
+            "sha": git(checkout, "rev-parse", "HEAD"),
+            "branch": git(checkout, "branch", "--show-current"),
+            "status": git(checkout, "status", "--porcelain=v1", "--untracked-files=all",
+                          "--ignore-submodules=none")}
+
+
+def validate_roles(roles, coordinator=None, policy=None, mode="work-on"):
+    expected = {"review"} if mode == "review" else set(ROLES)
+    require(set(roles) == expected, "Exactly Development, Review and Testing are required")
+    identities = []
+    for role in expected:
+        entry = roles[role]
+        require(entry.get("id") and entry.get("live") is True,
+                f"{role}: a verified live agent handle is required")
+        require(entry.get("independent_context") is True,
+                f"{role}: independent initial context is required")
+        identities.append(entry["id"])
+    if coordinator is not None:
+        require(coordinator.get("id"), "Coordinator ID is required")
+        identities.append(coordinator["id"])
+    require(len(identities) == len(set(identities)), "Roles must have distinct agent IDs")
+
+
+class Ledger:
+    def __init__(self, root=None, config=None):
+        self.config = configuration() if config is None else config
+        self.root = Path(root or ROOT).resolve()
+        require(self.root != PLUGIN_ROOT and PLUGIN_ROOT not in self.root.parents,
+                "Runtime state must live outside the installed plugin")
+        existing = self.root
+        while not existing.exists():
+            existing = existing.parent
+        inspected = subprocess.run(["git", "-C", str(existing), "rev-parse", "--show-toplevel"],
+                                   capture_output=True, text=True)
+        if inspected.returncode == 0:
+            checkout = Path(inspected.stdout.strip()).resolve()
+            require(checkout != self.root and checkout not in self.root.parents,
+                    "Runtime state must live outside the candidate checkout")
+        private_dir(self.root)
+        private_dir(self.root / "runs")
+
+    @contextlib.contextmanager
+    def locked(self):
+        path = self.root / ".lock"
+        require(not path.is_symlink(), "Refusing symlink lock")
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a+") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            # Serialize against existing legacy writers without changing legacy files.
+            with contextlib.ExitStack() as stack:
+                for root in sorted(self.config.get("legacy_roots", [])):
+                    legacy = Path(root).resolve()
+                    require(legacy != self.root, "Legacy state root cannot equal new state root")
+                    if not legacy.exists():
+                        continue
+                    require(not Path(root).is_symlink(), "Legacy root is symlinked; reconcile before assigning resources")
+                    lock = legacy / ".lock"
+                    require(lock.is_file() and not lock.is_symlink(), "Legacy lock unavailable; preserve claims")
+                    legacy_stream = stack.enter_context(lock.open("r"))
+                    fcntl.flock(legacy_stream, fcntl.LOCK_EX)
+                yield
+
+    def directory(self, run):
+        require(isinstance(run, str) and IDENT.fullmatch(run), "Invalid run ID")
+        return self.root / "runs" / run
+
+    def load(self, run):
+        directory = self.directory(run)
+        require(not directory.is_symlink(), "Refusing symlink run")
+        path = directory / "state.json"
+        require(path.is_file() and not path.is_symlink(), "Run record missing or symlinked")
+        state = read_json(path)
+        require(isinstance(state, dict) and state.get("schema") == 1 and state.get("id") == run
+                and isinstance(state.get("phase"), str), "Malformed or unsupported run record")
+        require(state.get("record_type") != "summary" or state["phase"] == "closed", "Invalid compact summary")
+        return state
+
+    def save(self, state, event):
+        path = self.directory(state["id"]) / "state.json"
+        if path.exists():
+            previous = read_json(path)
+            require(previous.get("record_type") != "summary", "Compact summaries are immutable")
+            require(previous["phase"] != "closed" or state["phase"] == "closed",
+                    "Closed runs are terminal and cannot be reopened")
+            require(previous["phase"] != "abandoned" or state["phase"] in ("abandoned", "closed"),
+                    "Human-abandoned runs cannot resume phase work")
+        state["updated"] = now()
+        state["events"].append({"time": now(), "event": event, "phase": state["phase"]})
+        atomic(self.directory(state["id"]) / "state.json", state)
+
+    def active_runs(self):
+        for directory in (self.root / "runs").iterdir():
+            require(not directory.is_symlink(), "Symlink run directory requires manual reconciliation")
+            if directory.is_dir():
+                state = self.load(directory.name)
+                if state["phase"] != "closed":
+                    yield state
+
+    def claim(self, checkout, resources, own_run=None):
+        others = list(self.active_runs())
+        for root in self.config.get("legacy_roots", []):
+            directory = Path(root) / "runs"
+            if not directory.exists():
+                continue
+            require(not directory.is_symlink(), "Legacy runs directory is symlinked")
+            for path in directory.iterdir():
+                require(path.is_dir() and not path.is_symlink(), "Unknown legacy run path; reconcile claims")
+                record = path / "state.json"
+                require(record.is_file() and not record.is_symlink(), "Legacy state missing or symlinked")
+                other = read_json(record)
+                require(other.get("schema") == 1 and other.get("phase"), "Unknown legacy state; preserve claims")
+                if other["phase"] != "closed":
+                    others.append(other)
+        for other in others:
+            if other["id"] == own_run and any(local["id"] == own_run and local == other
+                                                   for local in self.active_runs()):
+                continue
+            require(str(Path(other["checkout"]).resolve()) != checkout,
+                    f"Checkout is already claimed by active run {other['id']}")
+            for resource in resources:
+                for existing in other["resources"]:
+                    require(not (resource["mutable"] and existing["mutable"] and
+                                 existing["status"] == "active" and
+                                 resource["kind"] == existing["kind"] and
+                                 resource["id"] == existing["id"]),
+                            f"Mutable resource is claimed by active run {other['id']}")
+
+    def resource(self, value, candidate=None):
+        value = copy.deepcopy(value)
+        require(value.get("id") and value.get("kind") and value.get("setup"),
+                "Resource requires id, kind and setup")
+        require(type(value.get("owned")) is bool and type(value.get("mutable")) is bool,
+                "Resource ownership and mutability must be explicit booleans")
+        if value.get("additional_environment"):
+            require(value.get("reason") and candidate,
+                    "Additional testing environment requires a reason and candidate SHA")
+        value.update(status="active", candidate=candidate)
+        return value
+
+    def init(self, spec, session):
+        require(session, "Coordinator session ID is required")
+        require(spec.get("request") and spec.get("acceptance"), "Request and acceptance criteria required")
+        caps = spec.get("capabilities", {})
+        self.capabilities(caps, spec.get("policy", {}))
+        mode = spec.get("mode", "work-on")
+        require(mode in ("work-on", "review"), "Unknown entry mode")
+        validate_roles(spec.get("roles", {}), spec.get("coordinator", {}), spec.get("policy", {}), mode)
+        config = configuration(spec.get("overrides"))
+        if spec.get("round_override") is not None:
+            rounds.initial_rounds(0, spec["round_override"])
+        current = snapshot(spec["checkout"])
+        require(not current["status"], "Initial checkout must be clean, including untracked files")
+        repo = snapshot(spec["repository"])
+        require(repo["common"] == current["common"], "Repository and checkout do not share Git identity")
+        base = spec.get("base", "")
+        require(SHA.fullmatch(base), "Base must be a full commit SHA")
+        require(git(current["checkout"], "rev-parse", f"{base}^{{commit}}") == base,
+                "Base commit does not resolve exactly")
+        git(current["checkout"], "merge-base", "--is-ancestor", base, current["sha"])
+        state_path = self.root
+        checkout_path = Path(current["checkout"])
+        require(state_path != checkout_path and checkout_path not in state_path.parents,
+                "Run records must live outside the candidate checkout")
+        resources = [self.resource(item) for item in spec.get("resources", [])]
+        require(len({(r["kind"], r["id"]) for r in resources}) == len(resources), "Duplicate resources")
+        self.claim(current["checkout"], resources)
+        state = {"schema": 1, "id": uuid.uuid4().hex, "session": session,
+                 "request": spec["request"], "acceptance": spec["acceptance"],
+                 "repository": repo["checkout"], "checkout": current["checkout"],
+                 "checkout_owned": spec.get("checkout_owned") is True,
+                 "common": current["common"], "base": base, "initial": current,
+                 "candidate": None, "branch": None, "phase": "development", "repairs": 0,
+                 "roles": spec["roles"], "coordinator": spec["coordinator"],
+                 "capabilities": caps, "policy": spec.get("policy", {}), "resources": resources, "evidence": {},
+                 "development_reports": [], "review": None, "testing": None,
+                 "proposal": None, "approval": None, "existing_pr": None, "events": [], "history": [],
+                 "created": now(), "mode": mode, "configuration": config,
+                 "round_override": spec.get("round_override"), "budget": None,
+                 "findings": [], "review_stages": {}, "round_history": [],
+                 "repository_testing": discover_repository(current["checkout"]),
+                 "environment": spec.get("environment", {})}
+        if mode == "review":
+            state.update(candidate=current["sha"], branch=current["branch"], phase="review_pending")
+        self.save(state, "created")
+        atomic(self.directory(state["id"]) / "files" / "spec.json", spec)
+        self.prune(apply=True)
+        return state
+
+    def capabilities(self, caps, policy):
+        require(all(caps.get(key) is True for key in CAPABILITIES) and caps.get("evidence"),
+                "Required delegation or independent contexts unavailable")
+        require(caps.get("desktop_inspectable") is True or
+                (policy.get("allow_coordinator_summaries") is True and policy.get("human_override")),
+                "Desktop inspection unavailable without explicit user exception for coordinator summaries")
+
+    def session(self, state, session):
+        require(state.get("record_type") != "summary", "Compact summaries are immutable")
+        require(state["session"] == session, "Session changed: run recover with live bindings")
+
+
+    def block(self, state, message):
+        require(state["phase"] != "closed", "Closed runs are terminal: " + message)
+        if state["phase"] != "blocked":
+            state["resume_phase"] = state["phase"]
+        state["phase"] = "blocked"
+        state["blocker"] = message
+        state["approval"] = None
+        self.save(state, "blocked: " + message)
+        raise Stop(message)
+
+    def guard(self, state):
+        try:
+            current = snapshot(state["checkout"])
+            require(current["common"] == state["common"], "Checkout Git identity changed")
+            require(not current["status"], "Unexpected tracked/untracked source mutation")
+            expected = state["candidate"] or state["initial"]["sha"]
+            require(current["sha"] == expected, "Stale candidate: checkout HEAD changed")
+            if state["candidate"]:
+                require(current["branch"] == state["branch"], "Candidate branch changed")
+            return current
+        except (Stop, OSError) as exc:
+            self.block(state, str(exc))
+
+    def add_evidence(self, state, source, label):
+        require(state.get("record_type") != "summary", "Compact summaries are immutable")
+        require(label.strip(), "Evidence label required")
+        data = Path(source).read_bytes()
+        eid = uuid.uuid4().hex
+        path = self.directory(state["id"]) / "evidence" / eid
+        private_dir(path.parent)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        state["evidence"][eid] = {"label": label, "sha256": hashlib.sha256(data).hexdigest(),
+                                  "bytes": len(data), "recorded": now()}
+        self.save(state, "evidence added: " + eid)
+        return eid
+
+    def evidence(self, state, eid):
+        require(eid in state["evidence"], "Unknown evidence ID")
+        require(IDENT.fullmatch(eid), "Invalid evidence ID")
+        path = self.directory(state["id"]) / "evidence" / eid
+        require(not path.is_symlink(), "Evidence is symlinked")
+        data = path.read_bytes()
+        require(hashlib.sha256(data).hexdigest() == state["evidence"][eid]["sha256"],
+                "Evidence digest changed")
+        require(data.strip(), "Evidence cannot be empty")
+        return data
+
+    def agent(self, state, role, agent):
+        require(state["roles"][role]["id"] == agent, "Role agent ID differs; recovery/rebind required")
+
+    def clear_validity(self, state):
+        state["history"].append({key: copy.deepcopy(state[key])
+                                 for key in ("candidate", "review", "testing", "proposal", "approval")})
+        state.update(review=None, testing=None, proposal=None, approval=None)
+
+    def candidate(self, state, sha, agent, report):
+        require(state["phase"] == "development", "Only Development can submit a candidate now")
+        self.agent(state, "development", agent)
+        self.evidence(state, report)
+        require(SHA.fullmatch(sha), "Candidate must be a full commit SHA")
+        current = snapshot(state["checkout"])
+        if current["common"] != state["common"] or current["status"] or current["sha"] != sha:
+            self.block(state, "Candidate checkout is dirty, changed identity, or does not match SHA")
+        git(state["checkout"], "merge-base", "--is-ancestor", state["base"], sha)
+        require(sha != state.get("candidate"), "A repaired candidate must have a new revision")
+        if state["budget"] is None:
+            state["budget"] = rounds.new_budget(rounds.measure(state["checkout"], state["base"], sha),
+                                                 state.get("round_override"))
+        self.clear_validity(state)
+        state.update(candidate=sha, branch=current["branch"], phase="review_pending")
+        state["development_reports"].append({"candidate": sha, "report": report, "time": now()})
+        self.save(state, "candidate submitted")
+
+    def begin(self, state, phase, agent):
+        require(phase in ("review", "testing"), "Unknown verification phase")
+        require(state["phase"] == phase + "_pending", "Phase order violation")
+        self.agent(state, phase, agent)
+        if phase == "testing":
+            self.valid_result(state, "review")
+        before = self.guard(state)
+        state["phase"] = phase
+        state[phase] = {"candidate": state["candidate"], "agent": agent, "before": before,
+                        "started": now(), "outcome": None}
+        self.save(state, phase + " started")
+
+    def result(self, state, phase, agent, sha, outcome, report, finding_items=None):
+        require(phase in ("review", "testing") and state["phase"] == phase, "Phase order violation")
+        self.agent(state, phase, agent)
+        if sha != state["candidate"]:
+            self.block(state, "Result is for a stale candidate")
+        require(outcome in ("pass", "fail", "blocked"), "Unknown outcome")
+        self.evidence(state, report)
+        after = self.guard(state)
+        if phase == "review" and outcome != "blocked":
+            stage = state["review_stages"].get(sha)
+            require(stage and stage.get("final"), "Required specialist/reconciliation/critic coverage incomplete")
+            finding_items = stage["final"]["findings"]
+        if outcome != "blocked":
+            finding_items = reviews.findings(finding_items or [], sha)
+            required = [item for item in finding_items if item["severity"] != "P3"
+                        and item.get("disposition", "open") == "open"]
+            require((outcome == "fail") == bool(required), "Outcome must match open P0-P2 findings")
+            state["findings"] = (state["findings"] + finding_items) if phase == "testing" else finding_items
+        if state.get("budget"):
+            state["budget"]["outcomes"].append({"round": state["budget"]["round"], "candidate": sha,
+                                                "phase": phase, "outcome": outcome,
+                                                "findings": copy.deepcopy(finding_items)})
+        state[phase].update(after=after, outcome=outcome, report=report, finished=now())
+        if outcome == "blocked":
+            self.block(state, phase + " reported a blocker; inspect recorded evidence")
+        state["phase"] = ("testing_pending" if phase == "review" else "verified") if outcome == "pass" else "repair_pending"
+        if state.get("mode") == "review" and phase == "review" and outcome != "blocked":
+            state["phase"] = "reviewed"
+        self.save(state, phase + " result: " + outcome)
+
+    def valid_result(self, state, phase):
+        record = state.get(phase)
+        require(record and record["candidate"] == state["candidate"] and record["outcome"] == "pass",
+                phase + " has not passed for the exact candidate")
+        require(record["agent"] == state["roles"][phase]["id"], "Verification uses an obsolete role binding")
+        require(record.get("before") == record.get("after"), "Verification source snapshots differ")
+        self.evidence(state, record["report"])
+
+    def repair(self, state, agent, report):
+        require(state["phase"] == "repair_pending", "No failed verification awaiting repair")
+        self.agent(state, "development", agent)
+        self.evidence(state, report)
+        self.guard(state)
+        require(state.get("mode", "work-on") == "work-on", "Standalone review never repairs")
+        try:
+            rounds.reserve_repair(state["budget"], state["findings"])
+        except ValueError as exc:
+            self.block(state, str(exc))
+        state["round_history"].append({"candidate": state["candidate"], "findings": copy.deepcopy(state["findings"]),
+                                        "report": report, "round": state["budget"]["round"] - 1})
+        state["repairs"] += 1
+        self.clear_validity(state)
+        state["phase"] = "development"
+        self.save(state, "repair started")
+
+    def review_stage(self, state, action, packet):
+        require(state["phase"] == "review", "Review stage requires active Review")
+        self.guard(state)
+        sha = state["candidate"]
+        stages = state["review_stages"]
+        if action == "plan":
+            require(sha not in stages, "Candidate already has a persistent review plan")
+            paths = git(state["checkout"], "diff", "--name-only", "--no-renames", "-z", state["base"], sha).strip("\0").split("\0")
+            stages[sha] = reviews.start(sha, reviews.plan(paths, packet.get("judgments")))
+        else:
+            require(sha in stages, "Review plan missing")
+            stage = stages[sha]
+            try:
+                if action == "dispatch":
+                    identity = packet["agent"]
+                    require(identity not in [entry["id"] for role, entry in state["roles"].items()
+                                            if role != "review"] and identity != state["coordinator"]["id"],
+                            "Specialist/critic cannot reuse another primary role context")
+                    reviews.dispatch(stage, packet["name"], identity, packet.get("mode", "subagent"),
+                                     state["roles"]["review"]["id"],
+                                     state["configuration"]["specialist_timeout_seconds"], now())
+                elif action == "output":
+                    reviews.output(stage, packet["name"], packet["agent"], packet["output"], now())
+                elif action == "reconcile":
+                    reviews.reconcile(stage, packet)
+                elif action == "finalize":
+                    reviews.finalize(stage, packet)
+                else:
+                    raise Stop("Unknown review stage action")
+            except ValueError as exc:
+                self.save(state, "review stage rejected: " + str(exc))
+                raise Stop(str(exc)) from exc
+        self.save(state, "review stage: " + action)
+        return stages[sha]
+
+    def packet(self, state, role, specialist=None):
+        require(role in state["roles"], "Unknown role for this run")
+        packet = {"run": state["id"], "role": role, "agent": state["roles"][role]["id"], "request": state["request"],
+                  "acceptance": state["acceptance"], "checkout": state["checkout"],
+                  "base": state["base"], "candidate": state["candidate"],
+                  "repository_instructions": state["repository_testing"]["instructions"],
+                  "plugin_root": str(PLUGIN_ROOT),
+                  "output_directory": str(self.directory(state["id"]) / "files"),
+                  "settings": state["configuration"]["models"][role],
+                  "constraints": "Do not read other role histories, narratives or claimed test results. Do not recursively invoke entry skills."}
+        if role == "development":
+            packet.update(environment=state["environment"], repair_findings=state["findings"],
+                          source_access="Development alone may edit source. Commit only with task authorization.")
+        elif role == "testing":
+            packet.update(environment=state["environment"],
+                          testing_discovery=state["repository_testing"],
+                          source_access="No source writes. Application fixtures may change; record inherited state.")
+        else:
+            packet.update(source_access="Read-only code inspection. No tests, browser or application mutations.")
+        if specialist:
+            require(role == "review", "Only Review dispatches specialists")
+            stage = state["review_stages"].get(state["candidate"])
+            require(stage and specialist in stage["decisions"] and stage["decisions"][specialist]["selected"],
+                    "Specialist is not selected")
+            packet.update(role=specialist, settings=state["configuration"]["models"]["specialist"],
+                          guidance=str(PLUGIN_ROOT / "reviewers" / stage["decisions"][specialist]["guidance"]))
+        return packet
+
+    def propose(self, state, proposal):
+        require(not state["existing_pr"], "An existing PR is recorded; proposal changes need separate human authorization")
+        require(state["phase"] in ("verified", "proposed", "approved"), "Verification must finish first")
+        self.guard(state)
+        self.valid_result(state, "review")
+        self.valid_result(state, "testing")
+        require(all(proposal.get(key) for key in ("title", "body", "metadata")), "PR title, body and metadata required")
+        require(isinstance(proposal["metadata"], dict), "PR metadata must be a JSON object")
+        require(all(key in proposal["metadata"] for key in ("repository", "base", "head", "draft", "labels", "milestone")),
+                "Metadata requires repository, base, head, draft, labels and milestone (null if inapplicable)")
+        require(proposal["metadata"]["head"] == state["branch"] and state["branch"],
+                "PR head must equal the recorded candidate branch")
+        bound = {"candidate": state["candidate"], "title": proposal["title"],
+                 "body": proposal["body"], "metadata": proposal["metadata"]}
+        new = {"content": bound, "digest": digest(bound), "recorded": now()}
+        if not state["proposal"] or state["proposal"]["digest"] != new["digest"]:
+            state["approval"] = None
+            state["phase"] = "proposed"
+        state["proposal"] = new
+        self.save(state, "PR proposal recorded")
+        return new["digest"]
+
+    def approve(self, state, proposal_digest, message, reference, explicit):
+        require(state["phase"] == "proposed", "A concrete verified proposal is required")
+        self.guard(state)
+        self.valid_result(state, "review")
+        self.valid_result(state, "testing")
+        require(explicit is True and reference.strip() and message.strip(),
+                "Explicit human PR-opening approval message and reference required")
+        require(state["proposal"]["digest"] == proposal_digest, "Approval proposal digest is stale")
+        require(digest(state["proposal"]["content"]) == proposal_digest, "Proposal digest mismatch")
+        state["approval"] = {"candidate": state["candidate"], "proposal_digest": proposal_digest,
+                             "human_message": message, "reference": reference, "explicit_pr_opening": True,
+                             "recorded": now()}
+        state["phase"] = "approved"
+        self.save(state, "explicit human approval recorded")
+
+    def gate(self, state):
+        require(state["phase"] == "approved" or (state["phase"] == "verified" and state["existing_pr"]),
+                "Publishing blocked: run phase is not eligible")
+        self.guard(state)
+        self.valid_result(state, "review")
+        self.valid_result(state, "testing")
+        if state["existing_pr"]:
+            return self.update_gate(state)
+        proposal, approval = state.get("proposal"), state.get("approval")
+        require(state["phase"] == "approved" and proposal and approval,
+                "Publishing blocked: explicit approval of the concrete PR is absent")
+        require(proposal["digest"] == digest(proposal["content"]) == approval["proposal_digest"] and
+                proposal["content"]["candidate"] == state["candidate"] == approval["candidate"] and
+                approval.get("explicit_pr_opening") is True and approval.get("human_message") and approval.get("reference"),
+                "Publishing blocked: approval or proposal is stale")
+        self.save(state, "publishing gate passed; no PR command executed")
+        return {"allowed": True, "action": "create_pr", "candidate": state["candidate"], "proposal_digest": proposal["digest"],
+                "proposal": proposal["content"], "notice": "No PR created. Follow repository publishing workflow exactly."}
+
+    def published(self, state, url, report):
+        require(not state["existing_pr"], "Existing PR already recorded; never create a duplicate")
+        self.gate(state)
+        self.evidence(state, report)
+        metadata = state["proposal"]["content"]["metadata"]
+        parsed = urlparse(url)
+        expected_path = "/" + metadata["repository"] + "/pull/"
+        require(parsed.scheme == "https" and parsed.hostname and not parsed.username and not parsed.password
+                and not parsed.query and not parsed.fragment and parsed.path.startswith(expected_path)
+                and parsed.path[len(expected_path):].isdigit(), "PR URL must match the approved owner/repository identity")
+        expected_host = metadata.get("hostname", "github.com")
+        require(parsed.netloc == expected_host, "PR hostname differs from approved metadata")
+        state["existing_pr"] = {"url": url, "repository": metadata["repository"], "head": state["branch"],
+                                "creation_proposal": copy.deepcopy(state["proposal"]),
+                                "creation_approval": copy.deepcopy(state["approval"]),
+                                "publication_evidence": report, "published_candidate": state["candidate"],
+                                "recorded": now()}
+        state["phase"] = "published"
+        self.save(state, "externally created PR identity recorded")
+
+    def update_gate(self, state):
+        require(state["phase"] == "verified", "Existing PR update requires fresh verification")
+        pr = state["existing_pr"]
+        proposal, approval = pr["creation_proposal"], pr["creation_approval"]
+        require(digest(proposal["content"]) == proposal["digest"] == approval["proposal_digest"] and
+                proposal["content"]["candidate"] == approval["candidate"] and
+                approval.get("explicit_pr_opening") is True and approval.get("human_message") and approval.get("reference"),
+                "Original PR creation approval is missing or corrupted")
+        metadata = proposal["content"]["metadata"]
+        require(pr["head"] == state["branch"] == metadata["head"] and pr["repository"] == metadata["repository"],
+                "Existing PR repository/head identity differs")
+        parsed = urlparse(pr["url"])
+        require(parsed.scheme == "https" and parsed.netloc == metadata.get("hostname", "github.com") and
+                re.fullmatch("/" + re.escape(pr["repository"]) + r"/pull/[0-9]+", parsed.path)
+                and not parsed.query and not parsed.fragment, "Existing PR URL identity differs")
+        self.evidence(state, pr["publication_evidence"])
+        self.save(state, "existing PR candidate update gate passed; no publishing command executed")
+        return {"allowed": True, "action": "update_existing_pr", "url": pr["url"],
+                "repository": pr["repository"], "head": pr["head"], "candidate": state["candidate"],
+                "notice": "Update only the recorded PR candidate. No new PR or title/body/metadata changes authorized."}
+
+    def revise(self, state, report, finding_items=None):
+        require(state["phase"] in ("verified", "proposed", "approved", "published"),
+                "Revision requires a completed candidate or published PR")
+        self.evidence(state, report)
+        self.guard(state)
+        items = reviews.findings(finding_items or [], state["candidate"])
+        require(any(item["severity"] != "P3" and item.get("disposition", "open") == "open" for item in items),
+                "Revision requires an open P0-P2 finding")
+        state["findings"] = items
+        self.clear_validity(state)
+        state["phase"] = "repair_pending"
+        self.save(state, "observed CI/test/review failure recorded: " + report)
+
+    def pause(self, state, message, reference, explicit):
+        require(state["phase"] not in ("closed", "paused", "abandoned"), "Run is already paused, abandoned or closed")
+        require(explicit and message.strip() and reference.strip(), "Direct human pause request evidence required")
+        state["paused_phase"] = state["phase"]
+        state["pause_request"] = {"human_message": message, "reference": reference, "recorded": now()}
+        state["phase"] = "paused"
+        self.save(state, "paused by direct human request; coordinator must interrupt active role")
+
+    def resume(self, state, message, reference, explicit):
+        require(state["phase"] == "paused", "Run is not paused")
+        require(explicit and message.strip() and reference.strip(), "Direct human resume request evidence required")
+        self.guard(state)
+        phase = state["paused_phase"]
+        if phase in ("review", "testing"):
+            state[phase] = None
+            phase += "_pending"
+        state["phase"] = phase
+        state["history"].append({"pause_request": state.pop("pause_request"),
+                                  "resume_request": {"human_message": message, "reference": reference, "recorded": now()}})
+        state.pop("paused_phase")
+        self.save(state, "resumed by direct human request")
+
+    def recover(self, state, session, bindings, evidence, rebind=False):
+        require(state["phase"] not in ("closed", "abandoned"), "Closed or abandoned runs cannot be recovered")
+        require(session and session != state["session"], "Recovery requires a new coordinator session ID")
+        self.evidence(state, evidence)
+        self.guard(state)
+        was_paused = state["phase"] == "paused" or (state["phase"] == "blocked" and state.get("resume_phase") == "paused")
+        try:
+            validate_roles(bindings.get("roles", {}), bindings.get("coordinator", {}), state["policy"], state.get("mode", "work-on"))
+            self.capabilities(bindings.get("capabilities", {}), state["policy"])
+            old = {key: value["id"] for key, value in state["roles"].items()}
+            new = {key: value["id"] for key, value in bindings["roles"].items()}
+            require(state.get("blocker") != "Absolute ceiling of 15 candidate rounds reached",
+                    "Round ceiling cannot be reset by recovery")
+            if rebind:
+                require(bindings.get("rebind_reason") and old != new,
+                        "Explicit rebind requires replacement IDs and a reason; never claim history continuity")
+                authorization = bindings.get("rebind_authorization", {})
+                require(authorization.get("explicit") is True and authorization.get("human_message")
+                        and authorization.get("reference"), "Rebinding requires direct human authorization evidence")
+                self.clear_validity(state)
+                target = "review_pending" if state["candidate"] else "development"
+                if was_paused:
+                    state["paused_phase"] = target
+                    state["phase"] = "paused"
+                else:
+                    state["phase"] = target
+            else:
+                require(old == new, "Recorded handles unavailable/different: explicit rebind required")
+                require(bindings.get("continuity_evidence"), "Live followup/history continuity evidence required")
+                if state["phase"] == "blocked":
+                    require(bindings.get("resolved_blocker"), "Describe resolved blocker before recovery")
+                    state["phase"] = state["resume_phase"]
+                if state["phase"] in ("review", "testing"):
+                    state[state["phase"]] = None
+                    state["phase"] += "_pending"
+            state["history"].append({"prior_session": state["session"], "roles": state["roles"],
+                                      "recovery_evidence": evidence, "rebind": rebind})
+            state.update(session=session, roles=bindings["roles"], coordinator=bindings["coordinator"],
+                         capabilities=bindings["capabilities"], approval=None)
+            if state["phase"] == "approved":
+                state["phase"] = "proposed"
+            if state["phase"] == "paused" and state.get("paused_phase") == "approved":
+                state["paused_phase"] = "proposed"
+            state.pop("blocker", None)
+            state.pop("resume_phase", None)
+            self.save(state, "recovered with explicit live validation")
+        except Stop as exc:
+            self.block(state, str(exc))
+
+    def add_resource(self, state, resource):
+        require(state["phase"] not in ("closed", "blocked"), "Run is closed or blocked")
+        value = self.resource(resource, state["candidate"])
+        require(not any((r["kind"], r["id"]) == (value["kind"], value["id"]) for r in state["resources"]), "Resource already recorded")
+        self.claim(state["checkout"], [value], state["id"])
+        state["resources"].append(value)
+        self.save(state, "resource registered")
+
+    def abandon(self, state, message, reference, explicit):
+        require(state["phase"] in ("development", "review_pending", "review", "testing_pending", "testing",
+                                  "repair_pending", "verified", "reviewed", "proposed", "approved", "published", "paused", "blocked"),
+                "Only an unfinished known run can be explicitly abandoned")
+        require(explicit is True and message.strip() and reference.strip(),
+                "Direct human abandonment request evidence required; PR closure is not this authorization")
+        state["abandoned_from"] = state["phase"]
+        state["abandonment_request"] = {"human_message": message, "reference": reference, "recorded": now()}
+        state.update(phase="abandoned", approval=None)
+        self.save(state, "abandoned by direct human request; coordinator must stop all roles before cleanup")
+
+    def record_completed_pr(self, state, fact, report, confirmed):
+        require(state["phase"] in ("verified", "reviewed") and not state.get("existing_pr"),
+                "Only verified work missing its PR record can be reconciled for maintenance")
+        require(confirmed is True, "Attest live PR completion and idle chat/roles before reconciliation")
+        self.evidence(state, report)
+        current = snapshot(state["checkout"])
+        require(current["common"] == state["common"] and not current["status"],
+                "Preserve dirty or changed checkout identity")
+        require(fact.get("state") in ("MERGED", "CLOSED") and fact.get("closedAt") and
+                (fact["state"] == "MERGED") == bool(fact.get("mergedAt")),
+                "Require live merged or closed-unmerged PR facts")
+        require(fact.get("headRefOid") == current["sha"] and
+                (not current["branch"] or fact.get("headRefName") == current["branch"]),
+                "Completed PR must match the current clean checkout head and branch")
+        url = urlparse(fact.get("url", ""))
+        match = re.fullmatch(r"/([^/]+/[^/]+)/pull/([1-9][0-9]*)", url.path)
+        remote = git(state["checkout"], "remote", "get-url", "origin")
+        remote = re.sub(r"^git@([^:]+):", r"https://\1/", remote).rstrip("/")
+        if remote.endswith(".git"):
+            remote = remote[:-4]
+        origin = urlparse(remote)
+        require(match and url.scheme == "https" and not url.query and not url.fragment and
+                url.netloc.lower() == origin.netloc.lower() and
+                match[1].lower() == origin.path.lstrip("/").lower(),
+                "Completed PR repository must match this checkout's origin")
+        # Maintenance identity is separate from permission to publish or update a PR.
+        state["cleanup_pr"] = {key: fact.get(key) for key in
+                               ("url", "state", "headRefOid", "headRefName", "mergedAt", "closedAt")}
+        state["cleanup_pr"].update(report=report, recorded=now())
+        self.save(state, "completed PR reconciled for maintenance only; publication permissions unchanged")
+
+    def release_completed_environment(self, state, resource_id, fact, report, confirmed, check_only=False):
+        require(state["phase"] in ("verified", "published"),
+                "Preserve active, paused, blocked and approval-pending work")
+        require(confirmed is True, "Confirm idle task and no current borrowers; release only after actual teardown")
+        self.evidence(state, report)
+        resource = next((r for r in state["resources"]
+                         if r["id"] == resource_id and r["kind"] != "worktree"), None)
+        require(resource and resource["status"] == "active", "Active environment assignment required")
+        revision = state.get("candidate", "")
+        require(isinstance(revision, str) and SHA.fullmatch(revision), "Recorded candidate revision required")
+        checkout = Path(state["checkout"])
+        if checkout.exists() and (not checkout.is_dir() or
+                                  any(p.is_file() or p.is_symlink() for p in checkout.rglob("*"))):
+            current = snapshot(state["checkout"])
+            require(current["common"] == state["common"] and not current["status"] and
+                    current["sha"] == revision, "Preserve changed checkout identity or newer local work")
+        url = urlparse(fact.get("url", ""))
+        match = re.fullmatch(r"/([^/]+/[^/]+)/pull/([1-9][0-9]*)", url.path)
+        remote = git(state["repository"], "remote", "get-url", "origin").rstrip("/")
+        remote = re.sub(r"^git@([^:]+):", r"https://\1/", remote)
+        if remote.endswith(".git"):
+            remote = remote[:-4]
+        origin = urlparse(remote)
+        require(match and url.scheme == "https" and not url.query and not url.fragment and
+                url.netloc.lower() == origin.netloc.lower() and
+                match[1].lower() == origin.path.lstrip("/").lower(),
+                "Completed PR must belong to the recorded repository")
+        require(fact.get("state") in ("MERGED", "CLOSED"), "Live completed PR facts required")
+        try:
+            result = subprocess.run(["gh", "api", "--hostname", url.hostname,
+                                     f"repos/{match[1]}/commits/{revision}/pulls"],
+                                    capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            raise Stop("Could not verify recorded revision against GitHub")
+        require(result.returncode == 0, "Could not verify recorded revision against GitHub")
+        matches = [pr for pr in json.loads(result.stdout) if pr.get("html_url") == fact["url"]]
+        require(len(matches) == 1 and matches[0].get("state") == "closed" and
+                matches[0].get("merged_at") == fact.get("mergedAt") and
+                bool(matches[0].get("merged_at")) == (fact["state"] == "MERGED"),
+                "Recorded revision is not associated with that live completed PR")
+        if check_only:
+            return
+        resource.update(status="retired", retirement_evidence=report, retired=now(),
+                        completion_pr=fact["url"], completion_revision=revision)
+        self.save(state, "completed environment assignment released; task and publishing permissions preserved")
+
+    def cleanup_check(self, state):
+        phase = state["phase"]
+        if phase == "abandoned":
+            request = state.get("abandonment_request", {})
+            require(request.get("human_message") and request.get("reference"), "Human abandonment evidence missing")
+        else:
+            pr = state.get("existing_pr") or state.get("cleanup_pr") or {}
+            require(phase in ("published", "verified", "reviewed") and pr.get("url"),
+                    "Cleanup blocked: preserve unfinished, paused, blocked or approval-pending work")
+            if not state.get("existing_pr") and state.get("cleanup_pr"):
+                current = snapshot(state["checkout"])
+                require(current["common"] == state["common"] and not current["status"] and
+                        current["sha"] == pr["headRefOid"] and
+                        (not current["branch"] or current["branch"] == pr["headRefName"]),
+                        "Reconciled completion is stale; preserve newer or dirty work")
+                self.evidence(state, pr["report"])
+        return {"allowed": True, "run": state["id"], "phase": phase,
+                "notice": "Verify live PR completion or human abandonment, idle roles, ownership and local work before teardown."}
+
+    def retire(self, state, kind, resource_id, report, preserve_checkout=False):
+        self.cleanup_check(state)
+        self.evidence(state, report)
+        resource = next((r for r in state["resources"] if (r["kind"], r["id"]) == (kind, resource_id)), None)
+        require(resource and resource["owned"] and resource["status"] == "active", "Only an active owned resource may be retired")
+        require(not preserve_checkout or kind == "worktree", "Only a worktree can use --preserve-checkout")
+        if kind == "worktree":
+            require(preserve_checkout, "Use --preserve-checkout; native Codex owns worktree lifecycle")
+            current = snapshot(resource_id)
+            require(current["common"] == state["common"] and current["checkout"] == resource_id,
+                    "Retained checkout identity differs from this repository")
+            resource["checkout_preserved"] = True
+        resource.update(status="retired", retirement_evidence=report, retired=now())
+        self.save(state, "checkout preserved; assignment retired" if preserve_checkout else
+                  "resource retirement recorded; no cleanup executed")
+
+    def close(self, state, report, outcome=None, reference=None, explicit=False):
+        self.cleanup_check(state)
+        self.evidence(state, report)
+        require(state["phase"] != "closed", "Run is already closed")
+        require(not any(r["owned"] and r["status"] == "active" for r in state["resources"]),
+                "Stop and record retirement of owned resources before closing")
+        if outcome is not None:
+            require(outcome in ("merged", "abandoned") and explicit is True and reference and reference.strip(),
+                    "Terminal outcome requires explicit attestation and a merge/human-abandonment reference")
+            require(outcome != "merged" or (state.get("existing_pr") or state.get("cleanup_pr") or {}).get("url"),
+                    "Merged completion requires the recorded existing PR; verify actual merge, not closed-unmerged")
+            require(not state["checkout_owned"] or any(r["owned"] and r.get("kind") == "worktree"
+                    and r.get("id") == state["checkout"] and r.get("status") == "retired"
+                    for r in state["resources"]), "Record retirement of the owned worktree before terminal completion")
+            require(all(not r["owned"] or (r["status"] == "retired" and r.get("retirement_evidence"))
+                        for r in state["resources"]), "Owned resources require actual retirement evidence")
+            for resource in state["resources"]:
+                if resource["owned"]:
+                    self.evidence(state, resource["retirement_evidence"])
+                    if resource.get("archive_receipt"):
+                        require(outcome == "merged", "Archived worktree requires merged terminal outcome")
+                        self.evidence(state, resource["archive_receipt"]["archive_evidence"])
+            state["terminal"] = {"outcome": outcome, "completed_at": now(), "reference": reference,
+                                 "attested": True, "report": report}
+        else:
+            require(not reference and not explicit, "Specify a terminal outcome for completion attestation")
+        state["closed_from"] = state["phase"]
+        state["phase"] = "closed"
+        self.save(state, "run closed; candidate, cleanup evidence and recovery records preserved")
+        if outcome is not None:
+            self.prune(apply=True)
+
+    def retention_completion(self, state):
+        require(state.get("schema") == 1 and state.get("phase") == "closed", "Protected or unknown run")
+        require(state.get("record_type") in (None, "summary"), "Unknown record type")
+        terminal = state.get("terminal", {})
+        require(terminal.get("outcome") in ("merged", "abandoned") and terminal.get("attested") is True
+                and terminal.get("reference"), "No explicit merged/abandoned completion")
+        completed = datetime.datetime.fromisoformat(terminal["completed_at"].replace("Z", "+00:00"))
+        require(completed.tzinfo is not None, "Completion timestamp lacks timezone")
+        if state.get("record_type") == "summary":
+            require(state.get("cleanup_complete") is True, "Summary cleanup unconfirmed")
+            require(terminal["outcome"] != "merged" or state.get("pr"), "Merged PR identity missing")
+        else:
+            require(isinstance(state.get("resources"), list), "Missing resource records")
+            require(type(state.get("checkout_owned")) is bool, "Unknown checkout ownership")
+            require(not state["checkout_owned"] or any(r.get("owned") is True and r.get("kind") == "worktree"
+                    and r.get("id") == state["checkout"] and r.get("status") == "retired"
+                    for r in state["resources"]), "Owned worktree retirement unconfirmed")
+            require(terminal["outcome"] != "merged" or (state.get("existing_pr") or state.get("cleanup_pr") or {}).get("url"),
+                    "Merged PR identity missing")
+            self.evidence(state, terminal["report"])
+            for resource in state["resources"]:
+                require(type(resource.get("owned")) is bool, "Unknown resource ownership")
+                if resource["owned"]:
+                    require(resource.get("status") == "retired", "Owned resources still active")
+                    self.evidence(state, resource["retirement_evidence"])
+                    if resource.get("archive_receipt"):
+                        require(terminal["outcome"] == "merged", "Archived worktree has no merged terminal outcome")
+                        self.evidence(state, resource["archive_receipt"]["archive_evidence"])
+        return completed
+
+    def safe_retention_tree(self, directory, parent=None):
+        parent = parent or self.root / "runs"
+        require(parent in (self.root / "runs", self.root / "requests") and not parent.is_symlink(),
+                "Retention parent is not an owned directory")
+        require(not directory.is_symlink() and directory.resolve().parent == parent.resolve(),
+                "Retention path is not an owned run directory")
+        device = directory.stat().st_dev
+        require(device == parent.stat().st_dev, "Mounted run directory preserved")
+        for parent, directories, files in os.walk(directory, followlinks=False):
+            for name in directories + files:
+                item = Path(parent) / name
+                mode = item.lstat()
+                require(mode.st_dev == device and not stat.S_ISLNK(mode.st_mode)
+                        and (stat.S_ISDIR(mode.st_mode) or stat.S_ISREG(mode.st_mode)),
+                        "Symlink, mount or unsupported file in run; preserved")
+        require(shutil.rmtree.avoids_symlink_attacks, "Safe recursive removal unavailable on this runtime")
+
+    def legacy_artifacts(self, run):
+        """Recognize only old request folders whose control file binds this run and path."""
+        parent = self.root / "requests"
+        require(not parent.is_symlink(), "Symlink requests directory preserved")
+        if not parent.exists():
+            return []
+        result = []
+        for directory in parent.iterdir():
+            if directory.is_symlink() or not directory.is_dir():
+                continue
+            control = directory / "control.json"
+            if not control.is_file() or control.is_symlink():
+                continue
+            try:
+                owner = read_json(control)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(owner, dict) or owner.get("run") != run:
+                continue
+            require(owner.get("folder") == str(directory.resolve()), "Legacy artifact ownership path mismatch")
+            self.safe_retention_tree(directory, parent)
+            result.append(directory)
+        return result
+
+    def compact_summary(self, state):
+        def short(value):
+            return " ".join(str(value or "").split())[:300]
+        terminal = state["terminal"]
+        return {"schema": 1, "record_type": "summary", "id": state["id"], "phase": "closed",
+                "request": short(state.get("request")), "candidate": state.get("candidate"),
+                "rounds": (state.get("budget") or {}).get("round"),
+                "pr": (state.get("existing_pr") or state.get("cleanup_pr") or {}).get("url"), "cleanup_complete": True,
+                "terminal": {"outcome": terminal["outcome"], "completed_at": terminal["completed_at"],
+                             "reference": short(terminal["reference"]), "attested": True},
+                "checks": {phase: {"outcome": (state.get(phase) or {}).get("outcome"),
+                                   "candidate": (state.get(phase) or {}).get("candidate")}
+                           for phase in ("review", "testing")},
+                "cleanup": [{"kind": short(r.get("kind")), "id": short(r.get("id")),
+                             "checkout_preserved": r.get("checkout_preserved", False),
+                             "snapshot_reference": (r.get("archive_receipt") or {}).get("snapshot_reference"),
+                             "reference": r.get("retirement_evidence")}
+                            for r in state["resources"] if r["owned"]]}
+
+    def prune(self, apply=False, at=None):
+        """Caller holds the ledger lock. Only explicit terminal runs are eligible."""
+        current = at or datetime.datetime.now(datetime.timezone.utc)
+        result = {"apply": apply, "actions": [], "preserved": []}
+        for directory in sorted((self.root / "runs").iterdir()):
+            try:
+                self.safe_retention_tree(directory)
+                state = self.load(directory.name)
+                completed = self.retention_completion(state)
+                age = current - completed
+                if age < datetime.timedelta(days=30):
+                    continue
+                artifacts = self.legacy_artifacts(state["id"])
+                action = "remove" if age >= datetime.timedelta(days=90) else "compact"
+                if (action == "compact" and not artifacts and state.get("record_type") == "summary" and
+                        {item.name for item in directory.iterdir()} == {"state.json"}):
+                    continue
+                entry = {"run": directory.name, "action": action}
+                if artifacts:
+                    entry["artifacts"] = [str(path) for path in artifacts]
+                result["actions"].append(entry)
+                if not apply:
+                    continue
+                for artifact in artifacts:
+                    shutil.rmtree(artifact)
+                if action == "remove":
+                    shutil.rmtree(directory)
+                else:
+                    if state.get("record_type") != "summary":
+                        atomic(directory / "state.json", self.compact_summary(state))
+                    for item in directory.iterdir():
+                        if item.name != "state.json":
+                            if item.is_dir():
+                                shutil.rmtree(item)
+                            else:
+                                item.unlink()
+            except (Stop, OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                result["preserved"].append({"run": directory.name, "reason": str(exc)})
+        return result
+
+
+def parser():
+    root = argparse.ArgumentParser(description=__doc__)
+    subs = root.add_subparsers(dest="command", required=True)
+    commands = {}
+    for command in ("init", "prune", "show", "packet", "review-stage", "evidence", "candidate", "begin", "result", "repair", "propose", "approve", "gate", "published", "revise", "pause", "resume", "abandon", "cleanup-check", "record-completed-pr", "release-completed-environment", "recover", "resource", "retire", "close"):
+        sub = commands[command] = subs.add_parser(command)
+        if command not in ("init", "prune"):
+            sub.add_argument("--run", required=True)
+        if command not in ("show", "prune"):
+            sub.add_argument("--session", required=True)
+    root.add_argument("--state-root", type=Path, help="Private runtime directory outside checkout")
+    commands["init"].add_argument("--spec", required=True)
+    commands["packet"].add_argument("--role", choices=tuple(ROLES), required=True)
+    commands["packet"].add_argument("--specialist")
+    commands["review-stage"].add_argument("--action", choices=("plan", "dispatch", "output", "reconcile", "finalize"), required=True)
+    commands["review-stage"].add_argument("--file", required=True)
+    commands["result"].add_argument("--findings-file")
+    commands["revise"].add_argument("--findings-file", required=True)
+    commands["prune"].add_argument("--apply", action="store_true")
+    commands["record-completed-pr"].add_argument("--file", required=True, help="Live gh pr view JSON facts")
+    commands["record-completed-pr"].add_argument("--report", required=True)
+    commands["record-completed-pr"].add_argument("--confirm-live-pr-completion", action="store_true")
+    commands["release-completed-environment"].add_argument("--file", required=True)
+    commands["release-completed-environment"].add_argument("--report", required=True)
+    commands["release-completed-environment"].add_argument("--id", required=True)
+    commands["release-completed-environment"].add_argument("--confirm-completed-claim", action="store_true")
+    commands["release-completed-environment"].add_argument("--check-only", action="store_true")
+    commands["close"].add_argument("--outcome", choices=("merged", "abandoned"))
+    commands["close"].add_argument("--reference")
+    commands["close"].add_argument("--confirm-terminal-outcome", action="store_true")
+    for command in ("candidate", "begin", "result", "repair"):
+        commands[command].add_argument("--agent", required=True)
+    for command in ("candidate", "result"):
+        commands[command].add_argument("--sha", required=True)
+    for command in ("begin", "result"):
+        commands[command].add_argument("--phase", choices=("review", "testing"), required=True)
+    commands["result"].add_argument("--outcome", choices=("pass", "fail", "blocked"), required=True)
+    for command in ("candidate", "result", "repair", "retire", "close", "published", "revise"):
+        commands[command].add_argument("--report", required=True, help="Previously copied evidence ID")
+    commands["evidence"].add_argument("--file", required=True)
+    commands["evidence"].add_argument("--label", required=True)
+    commands["propose"].add_argument("--file", required=True, help="PR title/body/metadata JSON")
+    commands["approve"].add_argument("--digest", required=True)
+    commands["approve"].add_argument("--message-file", required=True)
+    commands["approve"].add_argument("--reference", required=True)
+    commands["approve"].add_argument("--confirm-explicit-human-pr-approval", action="store_true")
+    commands["published"].add_argument("--url", required=True)
+    for command in ("pause", "resume", "abandon"):
+        commands[command].add_argument("--message-file", required=True)
+        commands[command].add_argument("--reference", required=True)
+        commands[command].add_argument("--confirm-direct-human-request", action="store_true")
+    commands["recover"].add_argument("--bindings", required=True)
+    recovery_evidence = commands["recover"].add_mutually_exclusive_group(required=True)
+    recovery_evidence.add_argument("--evidence")
+    recovery_evidence.add_argument("--evidence-file")
+    commands["recover"].add_argument("--rebind", action="store_true")
+    commands["resource"].add_argument("--file", required=True)
+    commands["retire"].add_argument("--kind", required=True)
+    commands["retire"].add_argument("--id", required=True)
+    commands["retire"].add_argument("--preserve-checkout", action="store_true")
+    return root
+
+
+def main(argv=None):
+    os.umask(0o077)
+    args = parser().parse_args(argv)
+    try:
+        ledger = Ledger(args.state_root)
+        with ledger.locked():
+            if args.command == "init":
+                result = ledger.init(read_json(args.spec), args.session)
+            elif args.command == "prune":
+                result = ledger.prune(apply=args.apply)
+            else:
+                state = ledger.load(args.run)
+                if args.command not in ("show", "recover"):
+                    ledger.session(state, args.session)
+                command = args.command
+                if command == "show":
+                    result = state
+                elif command == "packet":
+                    result = ledger.packet(state, args.role, args.specialist)
+                elif command == "review-stage":
+                    result = ledger.review_stage(state, args.action, read_json(args.file))
+                elif command == "evidence":
+                    result = {"evidence": ledger.add_evidence(state, args.file, args.label)}
+                elif command == "candidate":
+                    ledger.candidate(state, args.sha, args.agent, args.report)
+                    result = state
+                elif command == "begin":
+                    ledger.begin(state, args.phase, args.agent)
+                    result = state
+                elif command == "result":
+                    ledger.result(state, args.phase, args.agent, args.sha, args.outcome, args.report,
+                                  read_json(args.findings_file) if args.findings_file else None)
+                    result = state
+                elif command == "repair":
+                    ledger.repair(state, args.agent, args.report)
+                    result = state
+                elif command == "propose":
+                    result = {"proposal_digest": ledger.propose(state, read_json(args.file))}
+                elif command == "approve":
+                    ledger.approve(state, args.digest, Path(args.message_file).read_text(), args.reference,
+                                   args.confirm_explicit_human_pr_approval)
+                    result = state
+                elif command == "gate":
+                    result = ledger.gate(state)
+                elif command == "published":
+                    ledger.published(state, args.url, args.report)
+                    result = state
+                elif command == "revise":
+                    ledger.revise(state, args.report, read_json(args.findings_file))
+                    result = state
+                elif command in ("pause", "resume", "abandon"):
+                    getattr(ledger, command)(state, Path(args.message_file).read_text(), args.reference,
+                                             args.confirm_direct_human_request)
+                    result = state
+                elif command == "cleanup-check":
+                    result = ledger.cleanup_check(state)
+                elif command == "release-completed-environment":
+                    ledger.release_completed_environment(state, args.id, read_json(args.file), args.report,
+                                                         args.confirm_completed_claim, args.check_only)
+                    result = {"resource": args.id, "phase": state["phase"], "check_only": args.check_only}
+                elif command == "record-completed-pr":
+                    ledger.record_completed_pr(state, read_json(args.file), args.report,
+                                               args.confirm_live_pr_completion)
+                    result = {"cleanup_pr": state["cleanup_pr"], "phase": state["phase"]}
+                elif command == "recover":
+                    evidence = args.evidence or ledger.add_evidence(state, args.evidence_file, "recovery validation")
+                    ledger.recover(state, args.session, read_json(args.bindings), evidence, args.rebind)
+                    result = state
+                elif command == "resource":
+                    ledger.add_resource(state, read_json(args.file))
+                    result = state
+                elif command == "retire":
+                    ledger.retire(state, args.kind, args.id, args.report, args.preserve_checkout)
+                    result = state
+                else:
+                    ledger.close(state, args.report, args.outcome, args.reference, args.confirm_terminal_outcome)
+                    result = state
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    except (Stop, OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"Stopped: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

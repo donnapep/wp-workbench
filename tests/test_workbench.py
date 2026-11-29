@@ -1,0 +1,273 @@
+"""Regressions for adaptive rounds, specialist coverage and portable operation."""
+import copy
+import datetime
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import test_pipeline as fixtures
+import pipeline as p
+import budget
+import reviews
+import runtime
+import maintenance
+import check_package
+import resolve_installed
+
+
+class BudgetTests(unittest.TestCase):
+    def test_every_size_boundary_and_override_ceiling(self):
+        # Off-by-one threshold edits must not silently reduce a candidate allowance.
+        cases = [(0, 3), (199, 3), (200, 4), (499, 4), (500, 5), (699, 5), (700, 6),
+                 (999, 6), (1000, 7), (1999, 7), (2000, 8), (2999, 8), (3000, 9),
+                 (4999, 9), (5000, 10), (9999, 10), (10000, 12), (50000, 12)]
+        for lines, expected in cases:
+            with self.subTest(lines=lines):
+                self.assertEqual(budget.initial_rounds(lines), expected)
+        for override, expected in ((1, 1), (7, 7), (15, 15), (16, 15), (100, 15)):
+            self.assertEqual(budget.initial_rounds(10000, override), expected)
+        for invalid in (0, -1, True, "3"):
+            with self.assertRaisesRegex(ValueError, "positive integer"):
+                budget.initial_rounds(0, invalid)
+
+    def test_boundary_extensions_do_not_multiply_by_finding_count(self):
+        # Boundary reservations use highest required severity once; P3 never grants a repair.
+        for severity, expected in (("P0", 5), ("P1", 5), ("P2", 4)):
+            with self.subTest(severity=severity):
+                state = budget.new_budget({"relevant_lines": 10})
+                state["round"] = 3
+                budget.reserve_repair(state, [{"id": "a", "severity": severity},
+                                              {"id": "b", "severity": "P2"}])
+                self.assertEqual((state["round"], state["allowance"]), (4, expected))
+                self.assertEqual(len(state["extensions"]), 1)
+        for item in ({"id": "a", "severity": "P3"},
+                     {"id": "a", "severity": "P1", "disposition": "deferred"},
+                     {"id": "a", "severity": "P2", "disposition": "rejected"}):
+            with self.assertRaisesRegex(ValueError, "No open P0-P2"):
+                budget.reserve_repair(budget.new_budget({"relevant_lines": 0}), [item])
+        state = budget.new_budget({"relevant_lines": 0}, 15)
+        state["round"] = 15
+        with self.assertRaisesRegex(ValueError, "ceiling of 15"):
+            budget.reserve_repair(state, [{"id": "a", "severity": "P0"}])
+        self.assertEqual(state["round"], 15)
+
+
+class SpecialistTests(unittest.TestCase):
+    def setUp(self):
+        self.sha = "a" * 40
+        self.at = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+        self.decisions = reviews.plan(["includes/example.php", "src/editor.tsx", "package.json"])
+        self.stage = reviews.start(self.sha, self.decisions)
+
+    def stamp(self, seconds=0):
+        return (self.at + datetime.timedelta(seconds=seconds)).isoformat()
+
+    def test_selection_judgment_and_mechanically_distinct_causes(self):
+        # PHP/UI/tooling signals and reasoned overrides must retain full selection coverage.
+        self.assertTrue(self.decisions["wordpress-architecture"]["selected"])
+        self.assertTrue(self.decisions["accessibility"]["selected"])
+        self.assertTrue(self.decisions["toolchains"]["selected"])
+        docs = reviews.plan(["README.md"], {"security": {"selected": True, "reason": "Documented privileged workflow changed"}})
+        self.assertTrue(docs["security"]["selected"])
+        self.assertFalse(docs["wordpress-architecture"]["selected"])
+        self.assertTrue(all(item["reason"] for item in docs.values()))
+        item = {"id": "one", "candidate": self.sha, "severity": "P2", "file": "a.php", "line": 2,
+                "cause": "Lost state", "evidence": "Read/write sequence", "impact": "Data loss", "action": "Serialize writes"}
+        duplicate = {**item, "id": "two", "severity": "P1"}
+        other = {**item, "id": "three", "cause": "Unauthorized write"}
+        result = reviews.deduplicate({"a": {"findings": [item]}, "b": {"findings": [duplicate, other]}})
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[0]["severity"], "P1")
+        self.assertEqual([source["id"] for source in result[0]["sources"]], ["one", "two"])
+
+    def test_output_retry_timeout_and_capacity_fallback(self):
+        # Invalid/late outputs cannot pass or restart an unlimited dispatch loop.
+        reviews.dispatch(self.stage, "security", "lead", "review-lead", "lead", 1200, self.stamp())
+        with self.assertRaisesRegex(ValueError, "candidate"):
+            reviews.output(self.stage, "security", "lead", {"candidate": "b" * 40}, self.stamp(1))
+        reviews.output(self.stage, "security", "lead", {"candidate": self.sha, "checks": ["Traced permissions"],
+                                                       "findings": []}, self.stamp(2))
+        self.assertEqual(self.stage["jobs"]["security"]["mode"], "review-lead")
+        self.assertEqual(len(self.stage["jobs"]["security"]["attempts"]), 2)
+        with self.assertRaisesRegex(ValueError, "retry allowance"):
+            reviews.output(self.stage, "security", "lead", {}, self.stamp(3))
+        reviews.dispatch(self.stage, "architecture", "specialist", "subagent", "lead", 1200, self.stamp())
+        with self.assertRaisesRegex(ValueError, "timeout"):
+            reviews.output(self.stage, "architecture", "specialist", {"candidate": self.sha,
+                           "checks": ["Inspected boundary"], "findings": []}, self.stamp(1200))
+        with self.assertRaisesRegex(ValueError, "Missing required specialist coverage"):
+            reviews.reconcile(self.stage, {"candidate": self.sha, "decisions": {}})
+        self.assertEqual(self.stage["jobs"]["architecture"]["status"], "timeout")
+
+    def test_required_critic_and_one_pass_with_evidence_resolution(self):
+        # A lead cannot bless its own result or repeat a valid critic to get a favorable answer.
+        for name, decision in self.decisions.items():
+            if decision["selected"]:
+                reviews.dispatch(self.stage, name, "lead", "review-lead", "lead", 1200, self.stamp())
+                reviews.output(self.stage, name, "lead", {"candidate": self.sha, "checks": ["Read relevant code"],
+                                                         "findings": []}, self.stamp(1))
+        reviews.reconcile(self.stage, {"candidate": self.sha, "checks": ["Validated evidence"], "decisions": {}})
+        with self.assertRaisesRegex(ValueError, "critic coverage incomplete"):
+            reviews.finalize(self.stage, {"candidate": self.sha, "findings": [], "evidence": "Source checked"})
+        with self.assertRaisesRegex(ValueError, "independent context"):
+            reviews.dispatch(self.stage, "critic", "lead", "subagent", "lead", 1200, self.stamp())
+        reviews.dispatch(self.stage, "critic", "independent-critic", "subagent", "lead", 1200, self.stamp())
+        reviews.output(self.stage, "critic", "independent-critic", {"candidate": self.sha, "checks": ["Checked skipped domains"],
+                       "verdict": "revise", "concerns": ["Explain no browser coverage"]}, self.stamp(2))
+        with self.assertRaisesRegex(ValueError, "runs once"):
+            reviews.dispatch(self.stage, "critic", "another-critic", "subagent", "lead", 1200, self.stamp(3))
+        with self.assertRaisesRegex(ValueError, "Resolve critic"):
+            reviews.finalize(self.stage, {"candidate": self.sha, "findings": [], "evidence": "Source checked"})
+        result = reviews.finalize(self.stage, {"candidate": self.sha, "findings": [], "evidence": "Source checked",
+                                  "critic_resolution": "Static review only; browser verification belongs to Testing"})
+        self.assertEqual(result, [])
+
+
+class WorkbenchTests(fixtures.PipelineTests):
+    # Inherit fixture helpers but only run the new tests here; original guards run in PipelineTests.
+    def test_shared_testing_budget_recovery_and_absolute_ceiling(self):
+        # Testing repairs consume the same persisted rounds and recovery cannot reset the ceiling.
+        self.submit()
+        self.verify("review")
+        self.verify("testing", "fail")
+        self.assertEqual(self.state["budget"]["round"], 1)
+        self.call("repair", "development-agent", self.eid)
+        self.assertEqual(self.state["budget"]["round"], 2)
+        self.submit()
+        self.verify("review", "fail")
+        self.call("recover", "session-two", self.bindings(), self.eid)
+        self.assertEqual(self.state["budget"]["round"], 2)
+        self.call("repair", "development-agent", self.eid)
+        self.assertEqual(self.state["budget"]["round"], 3)
+        # Drive each real candidate through a required finding, without rewriting state counters.
+        while True:
+            self.submit()
+            self.verify("review", "fail")
+            if self.state["budget"]["round"] == 15:
+                break
+            self.call("repair", "development-agent", self.eid)
+        before = copy.deepcopy(self.state["budget"])
+        with self.assertRaisesRegex(p.Stop, "ceiling of 15"):
+            self.call("repair", "development-agent", self.eid)
+        self.assertEqual(self.state["budget"], before)
+        with self.assertRaisesRegex(p.Stop, "ceiling cannot be reset"):
+            self.call("recover", "session-three", self.bindings(), self.eid)
+
+    def test_packets_and_standalone_review_keep_context_and_writes_separate(self):
+        # Complete private state must never leak developer reports/findings into Review or Testing packets.
+        self.submit()
+        self.state["development_reports"].append({"narrative": "Developer claims all tests pass"})
+        review_packet = self.call("packet", "review")
+        testing_packet = self.call("packet", "testing")
+        self.assertEqual(review_packet["agent"], "review-agent")
+        self.assertNotIn("development_reports", review_packet)
+        self.assertNotIn("findings", testing_packet)
+        self.assertIn("No source writes", testing_packet["source_access"])
+        self.call("begin", "review", "review-agent")
+        with self.assertRaisesRegex(p.Stop, "coverage incomplete"):
+            self.call("result", "review", "review-agent", self.state["candidate"], "pass", self.eid)
+        self.abandon()
+        self.call("close", self.eid)
+        spec = copy.deepcopy(self.spec)
+        spec.update(mode="review", roles={"review": self.spec["roles"]["review"]})
+        with self.ledger.locked():
+            self.state = self.ledger.init(spec, "standalone")
+        self.eid = self.call("add_evidence", self.report_file, "standalone report")
+        self.verify("review", "fail")
+        self.assertEqual(self.state["phase"], "reviewed")
+        with self.assertRaisesRegex(p.Stop, "No failed verification"):
+            self.call("repair", "development-agent", self.eid)
+        with self.assertRaisesRegex(p.Stop, "Phase order"):
+            self.call("begin", "testing", "testing-agent")
+
+    def test_legacy_claims_and_external_state_protect_existing_work(self):
+        # New runs may not take a legacy-owned checkout or mutable environment, or write runtime into source.
+        legacy = self.root / "legacy"
+        (legacy / "runs" / "old").mkdir(parents=True)
+        (legacy / ".lock").touch()
+        old = {"schema": 1, "id": "old", "phase": "paused", "checkout": str(self.repo), "resources": []}
+        path = legacy / "runs/old/state.json"
+        path.write_text(json.dumps(old))
+        ledger = p.Ledger(self.root / "new-ledger", config={"legacy_roots": [str(legacy)]})
+        before = path.read_bytes()
+        with ledger.locked(), self.assertRaisesRegex(p.Stop, "already claimed"):
+            ledger.init(self.spec, "new-session")
+        self.assertEqual(path.read_bytes(), before)
+        with self.assertRaisesRegex(p.Stop, "outside the candidate checkout"):
+            p.Ledger(self.repo / "runtime", config={"legacy_roots": []}).init(self.spec, "unsafe")
+
+    def test_noise_sizing_and_two_different_repository_skill_layouts(self):
+        # Installing outside a checkout must not bind testing discovery to the plugin's own layout.
+        for layout in (".agents/skills/e2e", ".claude/skills/browser-checks"):
+            repo = self.new_repo("plugin-" + str(len(list(self.root.glob("plugin-*")))))
+            skill = repo / layout / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("---\nname: local-e2e\ndescription: Repository E2E workflow\n---\nUse this repository setup.\n")
+            (repo / "AGENTS.md").write_text("Read " + layout + "/SKILL.md before browser work.\n")
+            (repo / "package-lock.json").write_text("noise\n" * 500)
+            (repo / "new.php").write_text("<?php\n// relevant source\n")
+            base = self.git(repo, "rev-parse", "HEAD")
+            self.git(repo, "add", ".")
+            self.git(repo, "commit", "-m", "layout fixture")
+            measured = budget.measure(repo, base, self.git(repo, "rev-parse", "HEAD"))
+            self.assertEqual(measured["relevant_lines"], 8)
+            self.assertEqual(measured["excluded"], ["package-lock.json"])
+            discovered = runtime.discover_repository(repo)
+            self.assertEqual(discovered["testing_skills"], [str(skill.resolve())])
+            self.assertIn(str(repo / "AGENTS.md"), discovered["instructions"])
+            output = subprocess.run(["python3", "-B", str(runtime.PLUGIN_ROOT / "scripts/runtime.py"),
+                                     "--repository", str(repo)], cwd=self.root, capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(output.stdout)["repository"]["checkout"], str(repo))
+
+
+# unittest otherwise repeats all inherited legacy tests in this subclass.
+for _name in list(fixtures.PipelineTests.__dict__):
+    if _name.startswith("test_"):
+        setattr(WorkbenchTests, _name, None)
+
+
+class DistributionTests(unittest.TestCase):
+    def test_package_and_maintenance_inventory_preserve_unsafe_records(self):
+        # Bad catalog references/private paths block publication; malformed runtime records stay protected.
+        root = Path(__file__).resolve().parents[1]
+        self.assertEqual(check_package.check(root), [])
+        with tempfile.TemporaryDirectory() as directory:
+            primary = Path(directory)
+            bad = primary / "runs/unknown"
+            bad.mkdir(parents=True)
+            (bad / "state.json").write_text("malformed")
+            before = (bad / "state.json").read_bytes()
+            self.assertTrue(maintenance.inventory(primary, [])[0]["protected"])
+            self.assertEqual((bad / "state.json").read_bytes(), before)
+
+    def test_installed_entrypoint_follows_public_version_and_rejects_disabled_plugins(self):
+        # A cache upgrade must resolve the new version without pinning personal paths or loading disabled code.
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            listing = {"installed": [{"pluginId": "wp-workbench@wp-workbench", "enabled": True,
+                       "marketplaceName": "wp-workbench", "name": "wp-workbench", "version": "9.0.0"}]}
+            root = home / "plugins/cache/wp-workbench/wp-workbench/9.0.0"
+            (root / ".codex-plugin").mkdir(parents=True)
+            (root / ".codex-plugin/plugin.json").write_text(json.dumps(
+                {"name": "wp-workbench", "version": "9.0.0", "skills": "./skills"}))
+            target = root / "skills/work-on/SKILL.md"
+            target.parent.mkdir(parents=True)
+            target.write_text("Fixture installed skill")
+            self.assertEqual(resolve_installed.resolve(listing=listing, codex_root=home), target.resolve())
+            listing["installed"][0]["enabled"] = False
+            with self.assertRaisesRegex(ValueError, "installed and enabled"):
+                resolve_installed.resolve(listing=listing, codex_root=home)
+
+    def test_configuration_task_overrides_and_model_requests(self):
+        # Task overrides must preserve other role defaults, including the current-chat coordinator.
+        config = runtime.configuration({"models": {"development": {"model": "available-model"}},
+                                        "specialist_timeout_seconds": 20}, machine={})
+        self.assertEqual(config["models"]["development"], {"model": "available-model", "reasoning_effort": "high"})
+        self.assertEqual(config["models"]["specialist"], {"model": "gpt-6.2-sol", "reasoning_effort": "high"})
+        self.assertEqual(config["models"]["review"]["model"], "gpt-6.2-astra")
+        self.assertEqual(config["models"]["critic"]["model"], "gpt-6.2-astra")
+        self.assertEqual(config["models"]["testing"]["reasoning_effort"], "medium")
+        self.assertIsNone(config["models"]["coordinator"]["model"])
+        self.assertEqual(config["specialist_timeout_seconds"], 20)
