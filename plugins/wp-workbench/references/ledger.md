@@ -6,9 +6,21 @@ Resolve the installed plugin root from the active skill, then run `python3 -B PL
 
 Directories use 0700; records/evidence use 0600. Updates are locked, atomically replaced and fsynced. Keep caller-authored input files private too. Init checks configured legacy claims under their existing lock, without migration. A missing/unknown legacy lock or record requires reconciliation. No source/runtime data should be stored in the plugin installation or candidate checkout.
 
+## Select new work or continuation
+
+Before spawning roles, run `runs --checkout ABSOLUTE_SELECTED_CHECKOUT`. It lists compact local and configured external runs for that Git repository, with task, phase, candidate, checkout claim and mutable resources. It includes completed invocations that retain history, so a matching repository or old run is not an instruction to resume it. External records remain read-only; use their owning installation/ledger when continuation is requested.
+
+Choose from the actual human request:
+
+- A distinct task starts with `init`, fresh role contexts and a fresh budget. Use the selected checkout when unclaimed. Never reuse another task's run simply because its checkout matches.
+- A request to continue a selected run uses `recover --run ID`, retaining its request, history and budget. A direct request to continue here authorizes the necessary session/checkout handoff and lost-role replacement when clear from context; record that request rather than asking again. Ask only when run/task selection or authorization is ambiguous.
+- A completed `verified`, `reviewed` or `published` invocation can release only its checkout access with `release-checkout --run ID --session TOKEN --evidence-file PRIVATE_COMPLETION_REPORT --reason REASON --confirm-idle-roles`. Observe all roles/specialists stopped or idle first. This operation works from a new coordinator and does not require stale HEAD to be restored: it makes no new verification claim. It preserves run phase, candidates, history, PR identity, owned resources and environment leases. It does not abandon, close, retire, delete or tear down anything. Active, paused, blocked and approval-pending invocations cannot release through this command.
+
+Use `release-checkout` when a completed invocation no longer needs its location, including at the end of an entrypoint after final verification and report preparation. Later distinct work may then initialize there. Legacy completed records can use the same explicit release. New runs cannot silently take claimed environments: preserve those leases and use a separate isolated environment, or explicitly recover the owning run. No environment is implicitly borrowed or retargeted by releasing a checkout.
+
 ## Initialization
 
-Use a clean assigned checkout and full base SHA. `init` never makes commits or edits source. Spawn readiness-only independent agents first, then initialize before dispatch. Put the temporary spec in a private external directory:
+Use an assigned checkout and full base SHA. `init` never makes commits or edits source. A work-on run may start with existing tracked/untracked edits only when `initial_changes` describes how to preserve them; the ledger records the dirty initial snapshot. Standalone review, candidate submission and verification require clean source. Do not commit, stash, reset or discard user edits to meet that condition. Isolate authorized changes in a clean checkout when unrelated edits must remain local; obtain commit authorization only when the user's rules require it. After selecting fresh work, spawn readiness-only independent agents, then initialize before dispatch. Use unique task names per run/session (for example, `development_NONCE`) and record actual returned handles. Put the temporary spec in a private external directory:
 
 ```json
 {
@@ -73,14 +85,43 @@ Copy each phase report using `evidence`; use its returned ID with `result --phas
 
 `pause`, `resume`, and `abandon` require `--message-file VERBATIM_HUMAN_MESSAGE --reference DIRECT_REFERENCE --confirm-direct-human-request` plus run/session. Interrupt active agents before recording a pause/abandonment. Pause persists across recovery/rebinding. Abandonment is terminal for phase work; a PR closure cannot impersonate a human abandonment command.
 
-A fresh coordinator uses `recover --session NEW_TOKEN --bindings PRIVATE_JSON --evidence-file PRIVATE_REPORT` (or a copied `--evidence ID`). Bindings include roles/coordinator/capabilities and `continuity_evidence` proving live recall of run, role and candidate, not merely reachable handles. Include `resolved_blocker` when appropriate. Recovery rechecks the exact clean candidate and restarts interrupted phase before-checks. It revokes pending creation approval and preserves round/stage records.
+A fresh coordinator uses `recover --session NEW_TOKEN --bindings PRIVATE_JSON --evidence-file PRIVATE_REPORT` (or a copied `--evidence ID`). Bindings include roles/coordinator/capabilities and `continuity_evidence` proving live recall of run, role and candidate. A matching textual handle from another chat is insufficient; names can repeat. Never inspect session databases. Include `resolved_blocker` when resolving an ordinary blocked phase. Recovery reclaims a released checkout only if no other run now claims it; conflicts leave the other run untouched. It revokes pending creation approval and preserves budget/history/stage records.
 
-If histories are lost, stop. Replacement requires `--rebind`, independently spawned replacement handles, `rebind_reason`, and `rebind_authorization: {explicit: true, human_message: text, reference: text}`. Record lost history and rerun verification. Never inspect session databases for model or recall proof.
+If histories are lost, use `--rebind`, independently spawned replacement handles with unique task names, `rebind_reason`, and `rebind_authorization: {explicit: true, human_message: text, reference: text}`. An already explicit human continuation request can supply this authorization; do not ask the human to repeat it. Record actual lost histories and retain the historical bindings. Rebinding preserves an unfinished Development phase and its reserved repair round. It otherwise requires fresh Review/Testing.
+
+To continue in another linked checkout, add `--checkout ABSOLUTE_DESTINATION` and include:
+
+```json
+{
+  "checkout_transfer": {
+    "previous": "/absolute/recorded-checkout",
+    "checkout": "/absolute/destination-checkout",
+    "checkout_owned": false,
+    "explicit": true,
+    "human_message": "Continue this run here",
+    "reference": "Direct human request reference",
+    "roles_idle": true,
+    "reason": "Authorized continuation from this selected checkout"
+  }
+}
+```
+
+The destination must share the recorded Git common directory and be clean/unclaimed. Another repository or independent clone is unsupported. Transfer never copies commits, edits or data; prepare the authorized candidate in the destination beforehand without altering the source. If the source has dirty/newer work, `source_changes` must describe what remains there; if it cannot be inspected, record `source_unavailable`. Source changes stay intact. Ownership is explicit; prior resource ownership cannot be overwritten.
+
+Transfer preserves old application/environment resources and claims. It archives prior setup and rediscoveries, resolves destination repository instructions/testing skills, and clears active environment URLs/commands/fixtures. Rediscover actual URLs, mounts and setup in the destination. Optionally supply factual `checkout_transfer.environment` with its destination `checkout`, `evidence` and setup fields; never reuse an old mounted environment without verifying its source and an authorized lease. A transfer does not move native chats, change chat working directories, create worktrees or tear down environments.
+
+A changed checkout or replacement roles starts an explicit `verification_epoch`. Prior same-candidate specialist stages, outputs and attempts remain historical; fresh review planning, specialist coverage and independent criticism are required in the new epoch. This is a new execution context, not a candidate repair: it does not reset consumed candidate rounds, reservations, allowance or extensions. An interrupted same-context recovery retains its existing stage, attempts and deadlines and only restarts the phase's before-check. An unchanged candidate with known open P0–P2 findings stays `repair_pending` after transfer/rebind, with findings and budget intact. Reserve its normal repair and submit a new candidate before Review; a new epoch cannot retry an unfavorable opinion. A failed standalone review stays `reviewed` with its known findings until an authorized changed candidate is selected.
+
+When later human-authorized commits have advanced a recorded candidate, add `--reconcile-candidate` and `candidate_reconciliation` in the bindings: `{previous: FULL_RECORDED_SHA, candidate: FULL_CURRENT_SHA, explicit: true, human_message: text, reference: text, roles_idle: true, reason: text}`. Ordinary recovery still rejects an unrecorded HEAD. Reconciliation accepts a clean descendant of both the recorded candidate and base. Without checkout transfer, its branch must match. It can combine with `--checkout` and `--rebind` under the recorded continuation authorizations. It consumes one available candidate round, keeps prior history/PR identity, revokes verification/proposal/approval and returns to `review_pending`. It cannot resume a human pause, enlarge/reset the budget or exceed 15 rounds. Required findings reserve a later repair normally.
+
+Unfinished Development can recover without pretending its dirty/in-progress source is a verified candidate. Include `development_checkpoint` with the exact current snapshot fields (`checkout`, `common`, `sha`, `branch`, `status`), `roles_idle: true` and a factual `reason`. HEAD must descend from the last recorded candidate (or initial HEAD). This preserves pending source, the Development phase and any already reserved round; it does not submit a candidate or permit verification/publication. When transferring unfinished work, prepare a clean destination containing the authorized progress; source edits are never copied automatically. Candidate submission still requires a clean committed SHA.
+
+Human pauses survive all recovery/transfer/rebind actions. Record a separate `resume` using the actual direct human resume instruction before phase work. Closed and abandoned runs cannot recover; start a distinct task only when actually requested. Never edit ledger records, reset Git, or initialize a replacement run to evade continuation limits.
 
 ## Separately requested publication and maintenance
 
 Work-on ends before PR preparation. For a later publishing request only, `propose --file PRIVATE_JSON` accepts title/body/metadata with repository, base, exact head branch, draft boolean, labels, milestone (null allowed), and hostname for enterprise GitHub. It requires fresh exact-candidate Review and Testing. Present concrete revision, summary, evidence/limits, full title/body/metadata and returned digest to the human. Wait for direct approval of opening that specific PR under applicable rules.
 
-`approve --digest DIGEST --message-file VERBATIM_REPLY --reference DIRECT_PROPOSAL_CONTEXT --confirm-explicit-human-pr-approval` records that approval. `gate` rechecks it and returns the exact permitted action; it executes no publishing command. Changed candidate or proposal revokes approval. Use the repository's authorized GitHub write tooling, verify the real PR identity and record `published --url URL --report EVIDENCE_ID`. A fresh verified repair to that existing PR permits only its candidate update, never a duplicate PR or unapproved metadata changes. Never auto-merge.
+`approve --digest DIGEST --message-file VERBATIM_REPLY --reference DIRECT_PROPOSAL_CONTEXT --confirm-explicit-human-pr-approval` records that approval. `gate` rechecks it and returns the exact permitted action; it executes no publishing command. Changed candidate or proposal revokes approval. Use the repository's authorized GitHub write tooling, verify the real PR identity and record `published --url URL --report EVIDENCE_ID`. A fresh verified repair to that existing PR permits only its candidate update, never a duplicate PR or unapproved metadata changes. A checkout transfer may use another local branch for verification, but the existing-PR gate still requires its original recorded head branch. Transfer does not retarget the PR or authorize another PR. Continue on a checkout of that original branch and reverify when publication is requested; do not rewrite recorded PR identity to bypass the gate. Never auto-merge.
 
 Resources use `resource --file PRIVATE_JSON`: canonical globally distinguishable id, kind, explicit owned/mutable booleans and setup. Additional test environments need `additional_environment: true`, a reason and recorded candidate. Borrowed resources are never owned. See cleanup.md for `cleanup-check`, maintenance reconciliation, preserved worktree retirement, terminal close and 30/90-day retention.

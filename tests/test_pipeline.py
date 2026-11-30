@@ -2,6 +2,7 @@
 
 import copy
 import fcntl
+import json
 import os
 from pathlib import Path
 import stat
@@ -109,8 +110,8 @@ class PipelineTests(unittest.TestCase):
         for name, decision in stage["decisions"].items():
             if not decision["selected"]:
                 continue
-            self.call("review_stage", "dispatch", {"name": name, "agent": "review-agent", "mode": "review-lead"})
-            self.call("review_stage", "output", {"name": name, "agent": "review-agent", "output": {
+            self.call("review_stage", "dispatch", {"name": name, "agent": self.state["roles"]["review"]["id"], "mode": "review-lead"})
+            self.call("review_stage", "output", {"name": name, "agent": self.state["roles"]["review"]["id"], "output": {
                 "candidate": sha, "checks": ["Synthetic code inspection fixture"],
                 "findings": items if first else []}})
             first = False
@@ -300,6 +301,418 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(p.Stop):
             self.call("recover", "session-two", self.bindings(), self.eid)
         self.assertEqual(self.state["phase"], "blocked")
+
+    def reconciliation_bindings(self, previous):
+        bindings = self.bindings()
+        bindings["candidate_reconciliation"] = {
+            "previous": previous, "candidate": self.git(self.repo, "rev-parse", "HEAD"),
+            "explicit": True, "human_message": "Reconcile the newer authorized candidate",
+            "reference": "Direct human reply in fixture", "roles_idle": True,
+            "reason": "Authorized follow-up commits preceded ledger recovery"}
+        return bindings
+
+    def test_explicit_candidate_reconciliation_preserves_history_and_requires_review(self):
+        self.approved()
+        self.call("published", "https://github.com/example/repo/pull/1", self.eid)
+        previous = self.state["candidate"]
+        old_pr = copy.deepcopy(self.state["existing_pr"])
+        old_roles = copy.deepcopy(self.state["roles"])
+        old_budget = copy.deepcopy(self.state["budget"])
+        self.git(self.repo, "commit", "--allow-empty", "-m", "authorized follow-up")
+        with self.assertRaisesRegex(p.Stop, "Stale candidate"):
+            self.call("recover", "session-two", self.bindings(), self.eid)
+
+        self.call("recover", "session-two", self.reconciliation_bindings(previous), self.eid,
+                  reconcile_candidate=True)
+
+        self.assertEqual(self.state["phase"], "review_pending")
+        self.assertEqual(self.state["candidate"], self.git(self.repo, "rev-parse", "HEAD"))
+        self.assertEqual(self.state["roles"], old_roles)
+        self.assertEqual(self.state["existing_pr"], old_pr)
+        self.assertEqual(self.state["budget"]["round"], old_budget["round"] + 1)
+        for key in ("allowance", "initial_allowance", "extensions", "relevant_lines"):
+            self.assertEqual(self.state["budget"][key], old_budget[key])
+        self.assertEqual(self.state["history"][-2]["candidate"], previous)
+        for key in ("review", "testing", "proposal", "approval"):
+            self.assertIsNone(self.state[key])
+        with self.assertRaisesRegex(p.Stop, "Phase order"):
+            self.call("begin", "testing", "testing-agent")
+
+    def test_candidate_reconciliation_requires_authorization_and_preserves_round_limits(self):
+        self.approved()
+        previous = self.state["candidate"]
+        self.git(self.repo, "commit", "--allow-empty", "-m", "authorized follow-up")
+        bindings = self.reconciliation_bindings(previous)
+        baseline = copy.deepcopy(self.state)
+        cases = (
+            ("authorization", "Direct human", {"explicit": False}),
+            ("role activity", "idle", {"roles_idle": False}),
+            ("stale request", "recorded candidate", {"previous": self.spec["base"]}),
+            ("allowance", "round allowance", {}),
+            ("ceiling", "15", {}),
+            ("paused", "paused", {}),
+        )
+        for name, message, changes in cases:
+            with self.subTest(name=name):
+                self.state = copy.deepcopy(baseline)
+                current = copy.deepcopy(bindings)
+                current["candidate_reconciliation"].update(changes)
+                if name == "stale request":
+                    current["candidate_reconciliation"]["previous"] = "0" * 40
+                if name in ("allowance", "ceiling"):
+                    self.state["budget"]["round"] = 15 if name == "ceiling" else self.state["budget"]["allowance"]
+                if name == "paused":
+                    self.call("pause", "Pause", "human fixture", True)
+                with self.assertRaisesRegex(p.Stop, message):
+                    self.call("recover", "session-two", current, self.eid, reconcile_candidate=True)
+                self.assertEqual(self.state["candidate"], previous)
+                self.assertEqual(self.state["budget"]["round"],
+                                 15 if name == "ceiling" else baseline["budget"]["allowance"]
+                                 if name == "allowance" else baseline["budget"]["round"])
+
+    def test_candidate_reconciliation_rejects_dirty_or_different_branch(self):
+        self.approved()
+        previous = self.state["candidate"]
+        self.git(self.repo, "commit", "--allow-empty", "-m", "authorized follow-up")
+        bindings = self.reconciliation_bindings(previous)
+        (self.repo / "source.txt").write_text("unsaved work\n")
+        with self.assertRaisesRegex(p.Stop, "dirty"):
+            self.call("recover", "session-two", bindings, self.eid, reconcile_candidate=True)
+        self.assertEqual((self.repo / "source.txt").read_text(), "unsaved work\n")
+        (self.repo / "source.txt").write_text("original\n")
+        self.git(self.repo, "switch", "-c", "another-branch")
+        with self.assertRaisesRegex(p.Stop, "branch"):
+            self.call("recover", "session-two", bindings, self.eid, reconcile_candidate=True)
+        self.assertEqual(self.state["candidate"], previous)
+        self.git(self.repo, "checkout", "--orphan", "replacement-history")
+        self.git(self.repo, "add", "source.txt")
+        self.git(self.repo, "commit", "-m", "rewritten history")
+        self.git(self.repo, "branch", "-M", "issue-branch")
+        bindings["candidate_reconciliation"]["candidate"] = self.git(self.repo, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(p.Stop, "Git inspection failed"):
+            self.call("recover", "session-two", bindings, self.eid, reconcile_candidate=True)
+        self.assertEqual(self.state["candidate"], previous)
+
+    def linked_checkout(self, name="continued-checkout"):
+        checkout = self.root / name
+        self.git(self.repo, "worktree", "add", "-b", name, str(checkout), "HEAD")
+        return checkout
+
+    def replacement_bindings(self):
+        bindings = self.bindings()
+        for role in bindings["roles"]:
+            bindings["roles"][role]["id"] = "replacement-" + role
+        bindings["rebind_reason"] = "Original native contexts unavailable in fresh session"
+        bindings["rebind_authorization"] = {
+            "explicit": True, "human_message": "Continue with replacement roles",
+            "reference": "Direct human fixture request"}
+        return bindings
+
+    def transfer_bindings(self, checkout, replacements=False):
+        bindings = self.replacement_bindings() if replacements else self.bindings()
+        bindings["checkout_transfer"] = {
+            "previous": self.state["checkout"], "checkout": str(checkout),
+            "checkout_owned": False, "explicit": True,
+            "human_message": "Continue this run in the selected worktree",
+            "reference": "Direct human fixture request", "roles_idle": True,
+            "reason": "Current session selected another linked checkout"}
+        return bindings
+
+    def test_completed_assignment_release_allows_fresh_work_without_releasing_environments(self):
+        self.call("add_resource", {"id": str(self.repo), "kind": "worktree", "owned": True,
+                                   "mutable": True, "setup": "Task checkout"})
+        self.call("add_resource", {"id": "retained-app", "kind": "application", "owned": True,
+                                   "mutable": True, "setup": "Task environment"})
+        self.verified()
+        previous = copy.deepcopy(self.state)
+        self.call("release_checkout", "fresh-coordinator", self.eid, True, "Final report delivered; all roles inactive")
+        with self.ledger.locked():
+            listed = self.ledger.runs(str(self.repo))
+            fresh = self.ledger.init(self.spec, "new-task")
+        self.assertEqual(self.state["phase"], "verified")
+        self.assertEqual(self.state["budget"], previous["budget"])
+        self.assertEqual(self.state["review"], previous["review"])
+        self.assertFalse(listed[0]["checkout_claimed"])
+        self.assertEqual(fresh["phase"], "development")
+        with self.ledger.locked(), self.assertRaisesRegex(p.Stop, "Mutable resource"):
+            self.ledger.add_resource(fresh, {"id": "retained-app", "kind": "application", "owned": False,
+                                            "mutable": True, "setup": "Cannot borrow a claimed environment"})
+        with self.assertRaisesRegex(p.Stop, "claimed"):
+            self.call("recover", "third-coordinator", self.bindings(), self.eid)
+        self.assertEqual(self.ledger.load(fresh["id"])["phase"], "development")
+        self.assertTrue(self.repo.exists())
+
+    def test_release_never_steals_protected_or_unfinished_checkout_assignments(self):
+        for phase in ("development", "review_pending", "review", "testing_pending", "testing", "repair_pending",
+                      "paused", "blocked", "proposed", "approved", "abandoned", "closed"):
+            with self.subTest(phase=phase):
+                state = copy.deepcopy(self.state)
+                state["phase"] = phase
+                with self.assertRaisesRegex(p.Stop, "completed invocation"):
+                    with self.ledger.locked():
+                        self.ledger.release_checkout(state, "new-session", self.eid, True, "New work requested")
+                self.assertNotIn("checkout_assignment", state)
+        self.verified()
+        with self.assertRaisesRegex(p.Stop, "idle"):
+            self.call("release_checkout", "new-session", self.eid, False, "Not yet idle")
+
+    def test_work_on_can_record_existing_edits_but_review_and_candidates_require_clean_source(self):
+        repo = self.new_repo("dirty-start")
+        (repo / "source.txt").write_text("existing user work\n")
+        (repo / "untracked.txt").write_text("preserve this too\n")
+        spec = self.make_spec(repo)
+        spec["initial_changes"] = "Preserve existing edits; isolate unrelated work before candidate verification"
+        with self.ledger.locked():
+            state = self.ledger.init(spec, "dirty-session")
+        self.assertIn("untracked.txt", state["initial"]["status"])
+        self.assertEqual((repo / "source.txt").read_text(), "existing user work\n")
+        with self.ledger.locked(), self.assertRaisesRegex(p.Stop, "dirty"):
+            self.ledger.candidate(state, state["initial"]["sha"], "development-agent",
+                                  self.ledger.add_evidence(state, self.report_file, "report"))
+        spec["mode"] = "review"
+        spec["roles"] = {"review": spec["roles"]["review"]}
+        with self.ledger.locked(), self.assertRaisesRegex(p.Stop, "clean"):
+            self.ledger.init(spec, "review-session")
+
+    def test_transfer_with_replacement_roles_preserves_budget_history_and_requires_fresh_review(self):
+        self.approved()
+        self.call("published", "https://github.com/example/repo/pull/1", self.eid)
+        self.state["environment"] = {"urls": ["https://old-fixture.invalid"], "commands": ["old setup"]}
+        self.ledger.save(self.state, "Original environment setup")
+        self.call("add_resource", {"id": str(self.repo), "kind": "worktree", "owned": True,
+                                   "mutable": True, "setup": "Original task checkout"})
+        self.call("add_resource", {"id": "original-app", "kind": "application", "owned": True,
+                                   "mutable": True, "setup": "Original application data"})
+        destination = self.linked_checkout()
+        previous = copy.deepcopy(self.state)
+        self.call("recover", "new-session", self.transfer_bindings(destination, True), self.eid,
+                  rebind=True, checkout=str(destination))
+        self.assertEqual(self.state["checkout"], str(destination))
+        self.assertEqual(self.state["branch"], "continued-checkout")
+        self.assertEqual(self.state["budget"], previous["budget"])
+        self.assertEqual(self.state["existing_pr"], previous["existing_pr"])
+        self.assertEqual(self.state["phase"], "review_pending")
+        self.assertEqual(self.state["environment"], {})
+        self.assertEqual(self.state["verification_epoch"], previous["verification_epoch"] + 1)
+        self.assertEqual(self.state["resources"][1], previous["resources"][1])
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), previous["candidate"])
+        self.assertTrue(any(item.get("roles") == previous["roles"] for item in self.state["history"]))
+        self.assertTrue(any(item.get("review_stages") == previous["review_stages"] for item in self.state["history"]))
+        self.assertNotIn(self.state["candidate"], self.state["review_stages"])
+        for key in ("review", "testing", "proposal", "approval"):
+            self.assertIsNone(self.state[key])
+        with self.assertRaisesRegex(p.Stop, "Phase order"):
+            self.call("begin", "testing", "replacement-testing")
+        self.call("begin", "review", "replacement-review")
+        with self.assertRaisesRegex(p.Stop, "coverage incomplete"):
+            self.call("result", "review", "replacement-review", self.state["candidate"], "pass", self.eid)
+        with self.ledger.locked():
+            fresh = self.ledger.init(self.spec, "different-task-at-original-location")
+        self.assertNotEqual(fresh["id"], self.state["id"])
+
+    def test_transfer_conflict_and_missing_authorization_leave_old_run_untouched(self):
+        self.verified()
+        destination = self.linked_checkout()
+        bindings = self.transfer_bindings(destination)
+        previous = copy.deepcopy(self.state)
+        bindings["checkout_transfer"]["explicit"] = False
+        with self.assertRaisesRegex(p.Stop, "Direct human"):
+            self.call("recover", "new-session", bindings, self.eid, checkout=str(destination))
+        self.assertEqual(self.ledger.load(self.state["id"]), previous)
+        bindings["checkout_transfer"]["explicit"] = True
+        with self.ledger.locked():
+            other = self.ledger.init(self.make_spec(destination), "other-task")
+        with self.assertRaisesRegex(p.Stop, "claimed"):
+            self.call("recover", "new-session", bindings, self.eid, checkout=str(destination))
+        self.assertEqual(self.ledger.load(self.state["id"]), previous)
+        self.assertEqual(self.ledger.load(other["id"])["session"], "other-task")
+
+    def test_transfer_and_candidate_reconciliation_can_replace_roles_without_resetting_rounds(self):
+        self.approved()
+        previous = self.state["candidate"]
+        destination = self.linked_checkout()
+        self.git(destination, "commit", "--allow-empty", "-m", "authorized continuation")
+        bindings = self.transfer_bindings(destination, True)
+        bindings["candidate_reconciliation"] = self.reconciliation_bindings(previous)["candidate_reconciliation"]
+        bindings["candidate_reconciliation"]["candidate"] = self.git(destination, "rev-parse", "HEAD")
+        budget = copy.deepcopy(self.state["budget"])
+        self.call("recover", "new-session", bindings, self.eid, rebind=True,
+                  reconcile_candidate=True, checkout=str(destination))
+        self.assertEqual(self.state["candidate"], self.git(destination, "rev-parse", "HEAD"))
+        self.assertEqual(self.state["budget"]["round"], budget["round"] + 1)
+        self.assertEqual(self.state["budget"]["allowance"], budget["allowance"])
+        self.assertEqual(self.state["phase"], "review_pending")
+        self.assertIsNone(self.state["approval"])
+
+    def test_transfer_keeps_human_pause_until_separate_human_resume(self):
+        self.submit()
+        self.call("pause", "Pause this task", "direct human pause", True)
+        destination = self.linked_checkout()
+        self.call("recover", "new-session", self.transfer_bindings(destination, True), self.eid,
+                  rebind=True, checkout=str(destination))
+        self.assertEqual(self.state["phase"], "paused")
+        self.assertEqual(self.state["pause_request"]["human_message"], "Pause this task")
+        with self.assertRaisesRegex(p.Stop, "Phase order"):
+            self.call("begin", "review", "replacement-review")
+        self.call("resume", "Resume this task", "direct human resume", True)
+        self.assertEqual(self.state["phase"], "review_pending")
+
+    def test_development_recovery_preserves_dirty_progress_and_reserved_repair_round(self):
+        self.submit()
+        self.verify("review", "fail")
+        self.call("repair", "development-agent", self.eid)
+        (self.repo / "source.txt").write_text("repair in progress\n")
+        self.call("pause", "Pause unfinished repair", "direct human pause", True)
+        binding = self.replacement_bindings()
+        binding["development_checkpoint"] = {**p.snapshot(self.repo), "roles_idle": True,
+                                             "reason": "Preserve unfinished authorized repair"}
+        budget = copy.deepcopy(self.state["budget"])
+        self.call("recover", "new-session", binding, self.eid, rebind=True)
+        self.assertEqual(self.state["phase"], "paused")
+        self.call("resume", "Resume unfinished repair", "direct human resume", True)
+        self.assertEqual(self.state["phase"], "development")
+        self.assertEqual(self.state["budget"], budget)
+        self.assertEqual((self.repo / "source.txt").read_text(), "repair in progress\n")
+        with self.assertRaisesRegex(p.Stop, "dirty"):
+            self.call("candidate", self.state["candidate"], "replacement-development", self.eid)
+
+    def test_transfer_rejects_other_repositories_dirty_destinations_and_unacknowledged_source_changes(self):
+        self.verified()
+        other_repo = self.new_repo("unrelated-repository")
+        with self.assertRaisesRegex(p.Stop, "same Git repository"):
+            self.call("recover", "new-session", self.transfer_bindings(other_repo), self.eid, checkout=str(other_repo))
+        destination = self.linked_checkout()
+        (destination / "unsaved.txt").write_text("destination user work\n")
+        with self.assertRaisesRegex(p.Stop, "must be clean"):
+            self.call("recover", "new-session", self.transfer_bindings(destination), self.eid, checkout=str(destination))
+        self.assertEqual((destination / "unsaved.txt").read_text(), "destination user work\n")
+        (destination / "unsaved.txt").unlink()
+        (self.repo / "source.txt").write_text("source work stays here\n")
+        binding = self.transfer_bindings(destination)
+        with self.assertRaisesRegex(p.Stop, "Describe original checkout changes"):
+            self.call("recover", "new-session", binding, self.eid, checkout=str(destination))
+        binding["checkout_transfer"]["source_changes"] = "Leave unrelated source edits untouched in original checkout"
+        self.call("recover", "new-session", binding, self.eid, checkout=str(destination))
+        self.assertEqual((self.repo / "source.txt").read_text(), "source work stays here\n")
+        self.assertEqual((destination / "source.txt").read_text(), "original\n")
+
+    def test_same_context_recovery_retains_specialist_attempts_and_verification_epoch(self):
+        self.submit()
+        self.call("begin", "review", "review-agent")
+        self.call("review_stage", "plan", {})
+        stage = self.state["review_stages"][self.state["candidate"]]
+        name = next(key for key, value in stage["decisions"].items() if value["selected"])
+        self.call("review_stage", "dispatch", {"name": name, "agent": "review-agent", "mode": "review-lead"})
+        with self.assertRaisesRegex(p.Stop, "bind the candidate"):
+            self.call("review_stage", "output", {"name": name, "agent": "review-agent", "output": {}})
+        before = copy.deepcopy(stage)
+        self.call("recover", "new-session", self.bindings(), self.eid)
+        self.assertEqual(self.state["verification_epoch"], 0)
+        self.assertEqual(self.state["review_stages"][self.state["candidate"]], before)
+        self.call("begin", "review", "review-agent")
+        with self.assertRaisesRegex(p.Stop, "bind the candidate"):
+            self.call("review_stage", "output", {"name": name, "agent": "review-agent", "output": {}})
+        with self.assertRaisesRegex(p.Stop, "retry allowance exhausted"):
+            self.call("review_stage", "output", {"name": name, "agent": "review-agent", "output": {}})
+
+    def test_fresh_cli_process_discovers_and_continues_a_real_linked_worktree(self):
+        self.approved()
+        self.call("published", "https://github.com/example/repo/pull/1", self.eid)
+        destination = self.linked_checkout()
+        self.git(destination, "commit", "--allow-empty", "-m", "authorized new candidate")
+        bindings = self.transfer_bindings(destination, True)
+        bindings["candidate_reconciliation"] = self.reconciliation_bindings(self.state["candidate"])["candidate_reconciliation"]
+        bindings["candidate_reconciliation"]["candidate"] = self.git(destination, "rev-parse", "HEAD")
+        bindings_file = self.root / "bindings.json"
+        bindings_file.write_text(json.dumps(bindings))
+        config_file = self.root / "config.json"
+        config_file.write_text('{"legacy_roots": []}')
+        environment = {**os.environ, "WP_WORKBENCH_CONFIG": str(config_file)}
+        command = [sys.executable, "-B", str(Path(p.__file__).resolve()), "--state-root", str(self.ledger.root)]
+        listed = subprocess.run([*command, "runs", "--checkout", str(destination)], cwd=destination,
+                                env=environment, text=True, capture_output=True, check=True)
+        self.assertEqual(json.loads(listed.stdout)[0]["id"], self.state["id"])
+        recovered = subprocess.run([*command, "recover", "--run", self.state["id"], "--session", "fresh-process",
+                                    "--bindings", str(bindings_file), "--evidence-file", str(self.report_file),
+                                    "--checkout", str(destination), "--rebind", "--reconcile-candidate"],
+                                   cwd=destination, env=environment, text=True, capture_output=True, check=True)
+        self.state = json.loads(recovered.stdout)
+        self.assertEqual(self.state["checkout"], str(destination))
+        self.assertEqual(self.state["phase"], "review_pending")
+        self.assertEqual(self.state["budget"]["round"], 2)
+        self.call("begin", "review", "replacement-review")
+        self.complete_review([])
+        self.call("result", "review", "replacement-review", self.state["candidate"], "pass", self.eid)
+        self.call("begin", "testing", "replacement-testing")
+        self.call("result", "testing", "replacement-testing", self.state["candidate"], "pass", self.eid)
+        with self.assertRaisesRegex(p.Stop, "repository/head identity differs"):
+            self.call("gate")
+        self.assertEqual(self.state["existing_pr"]["head"], "issue-branch")
+
+    def test_transfer_respects_configured_external_checkout_claims(self):
+        self.verified()
+        destination = self.linked_checkout()
+        external = p.Ledger(self.root / "external-ledger", config={"legacy_roots": []})
+        with external.locked():
+            other = external.init(self.make_spec(destination), "external-session")
+        self.ledger.config["legacy_roots"] = [str(external.root)]
+        previous = copy.deepcopy(self.state)
+        with self.assertRaisesRegex(p.Stop, "claimed"):
+            self.call("recover", "new-session", self.transfer_bindings(destination), self.eid, checkout=str(destination))
+        self.assertEqual(self.ledger.load(self.state["id"]), previous)
+        self.assertEqual(external.load(other["id"])["phase"], "development")
+        with self.ledger.locked():
+            matches = self.ledger.runs(str(destination))
+        self.assertEqual(sum(not item["local"] for item in matches), 1)
+
+    def test_standalone_review_continuation_sizes_legacy_budget_once_and_preserves_mode(self):
+        self.repo = self.new_repo("standalone-review")
+        spec = self.make_spec(self.repo)
+        spec.update(mode="review", roles={"review": spec["roles"]["review"]})
+        with self.ledger.locked():
+            self.state = self.ledger.init(spec, "review-session")
+        self.eid = self.call("add_evidence", self.report_file, "review report")
+        self.verify("review")
+        self.assertEqual(self.state["phase"], "reviewed")
+        self.state["budget"] = None  # Schema-1 review records predating candidate budgets.
+        self.ledger.save(self.state, "Legacy standalone review fixture")
+        previous = self.state["candidate"]
+        destination = self.linked_checkout()
+        self.git(destination, "commit", "--allow-empty", "-m", "authorized later review")
+        binding = self.transfer_bindings(destination, True)
+        binding["candidate_reconciliation"] = self.reconciliation_bindings(previous)["candidate_reconciliation"]
+        binding["candidate_reconciliation"]["candidate"] = self.git(destination, "rev-parse", "HEAD")
+        self.call("recover", "continued-review", binding, self.eid, rebind=True,
+                  reconcile_candidate=True, checkout=str(destination))
+        self.assertEqual(set(self.state["roles"]), {"review"})
+        self.assertEqual(self.state["budget"]["round"], 2)
+        self.call("begin", "review", "replacement-review")
+        self.complete_review([])
+        self.call("result", "review", "replacement-review", self.state["candidate"], "pass", self.eid)
+        self.assertEqual(self.state["phase"], "reviewed")
+        with self.assertRaisesRegex(p.Stop, "not eligible"):
+            self.call("gate")
+
+    def test_same_candidate_transfer_cannot_retry_an_unfavorable_review_without_repair(self):
+        self.submit()
+        self.verify("review", "fail")
+        findings = copy.deepcopy(self.state["findings"])
+        budget = copy.deepcopy(self.state["budget"])
+        destination = self.linked_checkout()
+        self.call("recover", "new-session", self.transfer_bindings(destination, True), self.eid,
+                  rebind=True, checkout=str(destination))
+        self.assertEqual(self.state["phase"], "repair_pending")
+        self.assertEqual(self.state["findings"], findings)
+        self.assertEqual(self.state["budget"], budget)
+        with self.assertRaisesRegex(p.Stop, "Phase order"):
+            self.call("begin", "review", "replacement-review")
+        self.call("repair", "replacement-development", self.eid)
+        self.assertEqual(self.state["budget"]["round"], budget["round"] + 1)
+        with self.assertRaisesRegex(p.Stop, "new revision"):
+            self.call("candidate", self.state["candidate"], "replacement-development", self.eid)
+        self.git(destination, "commit", "--allow-empty", "-m", "required repair fixture")
+        self.call("candidate", self.git(destination, "rev-parse", "HEAD"), "replacement-development", self.eid)
+        self.assertEqual(self.state["phase"], "review_pending")
 
     def test_closed_run_cannot_recover_after_checkout_claimed_by_another_run(self):
         resource = {"id": "shared-environment", "kind": "application", "owned": False,

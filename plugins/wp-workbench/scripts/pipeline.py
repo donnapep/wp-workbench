@@ -191,8 +191,8 @@ class Ledger:
                 if state["phase"] != "closed":
                     yield state
 
-    def claim(self, checkout, resources, own_run=None):
-        others = list(self.active_runs())
+    def claimed_runs(self):
+        others = [(self.root, state) for state in self.active_runs()]
         for root in self.config.get("legacy_roots", []):
             directory = Path(root) / "runs"
             if not directory.exists():
@@ -205,17 +205,43 @@ class Ledger:
                 other = read_json(record)
                 require(other.get("schema") == 1 and other.get("phase"), "Unknown legacy state; preserve claims")
                 if other["phase"] != "closed":
-                    others.append(other)
-        for other in others:
-            if other["id"] == own_run and any(local["id"] == own_run and local == other
-                                                   for local in self.active_runs()):
+                    others.append((Path(root).resolve(), other))
+        return others
+
+    def checkout_claimed(self, state):
+        return state["phase"] != "closed" and state.get("checkout_assignment", {}).get("status") != "released"
+
+    def mutable_resources(self, state):
+        for resource in state["resources"]:
+            if resource["status"] != "active" or not resource["mutable"]:
                 continue
-            require(str(Path(other["checkout"]).resolve()) != checkout,
+            if resource["kind"] == "worktree" and (resource.get("access") == "released" or
+                    (resource["id"] == state["checkout"] and not self.checkout_claimed(state))):
+                continue
+            yield resource
+
+    def runs(self, checkout):
+        current = snapshot(checkout)
+        return [{"id": other["id"], "state_root": str(root), "local": root == self.root,
+                 "mode": other.get("mode", "work-on"), "request": other.get("request"),
+                 "phase": other["phase"], "checkout": other["checkout"],
+                 "candidate": other.get("candidate"), "checkout_claimed": self.checkout_claimed(other),
+                 "same_checkout": other["checkout"] == current["checkout"],
+                 "resources": [{"kind": r["kind"], "id": r["id"]} for r in self.mutable_resources(other)]}
+                for root, other in self.claimed_runs()
+                if other.get("common") == current["common"] or other["checkout"] == current["checkout"]]
+
+    def claim(self, checkout, resources, own_run=None):
+        resources = [*resources, {"kind": "worktree", "id": checkout, "mutable": True}]
+        for root, other in self.claimed_runs():
+            if root == self.root and other["id"] == own_run:
+                continue
+            require(not self.checkout_claimed(other) or str(Path(other["checkout"]).resolve()) != checkout,
                     f"Checkout is already claimed by active run {other['id']}")
             for resource in resources:
-                for existing in other["resources"]:
+                for existing in self.mutable_resources(other):
                     require(not (resource["mutable"] and existing["mutable"] and
-                                 existing["status"] == "active" and
+                                 resource.get("access") != "released" and
                                  resource["kind"] == existing["kind"] and
                                  resource["id"] == existing["id"]),
                             f"Mutable resource is claimed by active run {other['id']}")
@@ -244,7 +270,9 @@ class Ledger:
         if spec.get("round_override") is not None:
             rounds.initial_rounds(0, spec["round_override"])
         current = snapshot(spec["checkout"])
-        require(not current["status"], "Initial checkout must be clean, including untracked files")
+        require(not current["status"] or (mode == "work-on" and
+                isinstance(spec.get("initial_changes"), str) and spec["initial_changes"].strip()),
+                "Initial checkout must be clean or work-on must describe preservation of initial_changes")
         repo = snapshot(spec["repository"])
         require(repo["common"] == current["common"], "Repository and checkout do not share Git identity")
         base = spec.get("base", "")
@@ -272,10 +300,15 @@ class Ledger:
                  "created": now(), "mode": mode, "configuration": config,
                  "round_override": spec.get("round_override"), "budget": None,
                  "findings": [], "review_stages": {}, "round_history": [],
+                 "verification_epoch": 0,
                  "repository_testing": discover_repository(current["checkout"]),
                  "environment": spec.get("environment", {})}
+        if current["status"]:
+            state["initial_changes"] = spec["initial_changes"]
         if mode == "review":
             state.update(candidate=current["sha"], branch=current["branch"], phase="review_pending")
+            state["budget"] = rounds.new_budget(rounds.measure(current["checkout"], base, current["sha"]),
+                                                 state.get("round_override"))
         self.save(state, "created")
         atomic(self.directory(state["id"]) / "files" / "spec.json", spec)
         self.prune(apply=True)
@@ -305,6 +338,7 @@ class Ledger:
 
     def guard(self, state):
         try:
+            require(self.checkout_claimed(state), "Checkout assignment released; explicitly recover before more phase work")
             current = snapshot(state["checkout"])
             require(current["common"] == state["common"], "Checkout Git identity changed")
             require(not current["status"], "Unexpected tracked/untracked source mutation")
@@ -315,6 +349,21 @@ class Ledger:
             return current
         except (Stop, OSError) as exc:
             self.block(state, str(exc))
+
+    def release_checkout(self, state, session, report, roles_idle, reason):
+        require(state["phase"] in ("verified", "reviewed", "published"),
+                "Only a completed invocation may release its checkout assignment")
+        require(session and roles_idle is True and reason.strip(),
+                "Confirm all roles idle and record the completion reason")
+        self.evidence(state, report)
+        require(self.checkout_claimed(state), "Checkout assignment already released")
+        state["checkout_assignment"] = {"status": "released", "session": session, "report": report,
+                                         "reason": reason, "recorded": now()}
+        for resource in state["resources"]:
+            if resource["kind"] == "worktree" and resource["id"] == state["checkout"]:
+                resource["access"] = "released"
+        state["approval"] = None
+        self.save(state, "completed invocation released checkout access; run and environment assignments preserved")
 
     def add_evidence(self, state, source, label):
         require(state.get("record_type") != "summary", "Compact summaries are immutable")
@@ -393,6 +442,8 @@ class Ledger:
         if phase == "review" and outcome != "blocked":
             stage = state["review_stages"].get(sha)
             require(stage and stage.get("final"), "Required specialist/reconciliation/critic coverage incomplete")
+            require(stage.get("verification_epoch", 0) == state.get("verification_epoch", 0),
+                    "Review result belongs to an earlier verification context")
             finding_items = stage["final"]["findings"]
         if outcome != "blocked":
             finding_items = reviews.findings(finding_items or [], sha)
@@ -446,9 +497,12 @@ class Ledger:
             require(sha not in stages, "Candidate already has a persistent review plan")
             paths = git(state["checkout"], "diff", "--name-only", "--no-renames", "-z", state["base"], sha).strip("\0").split("\0")
             stages[sha] = reviews.start(sha, reviews.plan(paths, packet.get("judgments")))
+            stages[sha].update(verification_epoch=state.get("verification_epoch", 0), checkout=state["checkout"])
         else:
             require(sha in stages, "Review plan missing")
             stage = stages[sha]
+            require(stage.get("verification_epoch", 0) == state.get("verification_epoch", 0),
+                    "Review stage belongs to an earlier verification context")
             try:
                 if action == "dispatch":
                     identity = packet["agent"]
@@ -477,6 +531,7 @@ class Ledger:
         packet = {"run": state["id"], "role": role, "agent": state["roles"][role]["id"], "request": state["request"],
                   "acceptance": state["acceptance"], "checkout": state["checkout"],
                   "base": state["base"], "candidate": state["candidate"],
+                  "verification_epoch": state.get("verification_epoch", 0),
                   "repository_instructions": state["repository_testing"]["instructions"],
                   "plugin_root": str(PLUGIN_ROOT),
                   "output_directory": str(self.directory(state["id"]) / "files"),
@@ -621,7 +676,15 @@ class Ledger:
     def resume(self, state, message, reference, explicit):
         require(state["phase"] == "paused", "Run is not paused")
         require(explicit and message.strip() and reference.strip(), "Direct human resume request evidence required")
-        self.guard(state)
+        if state["paused_phase"] == "development":
+            current = snapshot(state["checkout"])
+            require(self.checkout_claimed(state) and current["common"] == state["common"],
+                    "Development checkout assignment or Git identity changed")
+            git(state["checkout"], "merge-base", "--is-ancestor",
+                state["candidate"] or state["initial"]["sha"], current["sha"])
+            state["history"].append({"resumed_development_snapshot": current})
+        else:
+            self.guard(state)
         phase = state["paused_phase"]
         if phase in ("review", "testing"):
             state[phase] = None
@@ -632,12 +695,111 @@ class Ledger:
         state.pop("paused_phase")
         self.save(state, "resumed by direct human request")
 
-    def recover(self, state, session, bindings, evidence, rebind=False):
+    def reconcile_candidate(self, state, bindings, evidence, transferred=False):
+        phase = state.get("resume_phase") if state["phase"] == "blocked" else state["phase"]
+        require(phase != "paused", "Candidate reconciliation cannot resume a paused run")
+        require(phase in ("verified", "reviewed", "proposed", "approved", "published",
+                          "review_pending", "review", "testing_pending", "testing", "repair_pending"),
+                "Candidate reconciliation requires a recorded verification candidate")
+        request = bindings.get("candidate_reconciliation", {})
+        require(request.get("explicit") is True and request.get("human_message") and request.get("reference"),
+                "Direct human candidate reconciliation authorization required")
+        require(request.get("roles_idle") is True and request.get("reason"),
+                "Confirm all roles idle and explain candidate reconciliation")
+        previous = state["candidate"]
+        require(previous and request.get("previous") == previous, "Reconciliation must name the recorded candidate")
+        candidate = request.get("candidate", "")
+        require(isinstance(candidate, str) and SHA.fullmatch(candidate) and candidate != previous,
+                "Reconciliation requires a newer full candidate SHA")
+        current = snapshot(state["checkout"])
+        require(current["common"] == state["common"] and not current["status"],
+                "Cannot reconcile a dirty checkout or changed Git identity")
+        require((transferred or current["branch"] == state["branch"]) and current["sha"] == candidate,
+                "Reconciled candidate must match the current branch and HEAD")
+        git(state["checkout"], "merge-base", "--is-ancestor", previous, candidate)
+        git(state["checkout"], "merge-base", "--is-ancestor", state["base"], candidate)
+        budget = state.get("budget")
+        if budget is None and state.get("mode") == "review":
+            budget = state["budget"] = rounds.new_budget(
+                rounds.measure(state["checkout"], state["base"], previous), state.get("round_override"))
+        require(budget and budget["round"] < rounds.HARD_LIMIT,
+                "Absolute ceiling of 15 candidate rounds reached")
+        require(budget["round"] < budget["allowance"], "Candidate reconciliation exceeds the existing round allowance")
+        state["round_history"].append({"candidate": previous, "findings": copy.deepcopy(state["findings"]),
+                                        "report": evidence, "round": budget["round"]})
+        self.clear_validity(state)
+        state["history"][-1]["candidate_reconciliation"] = {**copy.deepcopy(request), "report": evidence}
+        budget["round"] += 1
+        budget["outcomes"].append({"round": budget["round"], "candidate": candidate,
+                                   "phase": "recovery", "outcome": "candidate_reconciled", "report": evidence})
+        state.update(candidate=candidate, phase="review_pending", findings=[])
+
+    def transfer_checkout(self, state, checkout, bindings, evidence):
+        request = bindings.get("checkout_transfer", {})
+        require(request.get("explicit") is True and request.get("human_message") and request.get("reference"),
+                "Direct human checkout continuation authorization required")
+        require(request.get("roles_idle") is True and request.get("reason"),
+                "Confirm all roles idle and explain the checkout transfer")
+        current = snapshot(checkout)
+        require(request.get("previous") == state["checkout"] and request.get("checkout") == current["checkout"],
+                "Checkout transfer must name the recorded source and selected destination")
+        require(current["common"] == state["common"], "Checkout transfer requires the same Git repository")
+        require(not current["status"], "Checkout transfer destination must be clean")
+        require(type(request.get("checkout_owned")) is bool, "Destination checkout ownership must be explicit")
+        try:
+            source = snapshot(state["checkout"])
+        except (Stop, OSError):
+            require(request.get("source_unavailable"), "Record why the original checkout cannot be inspected")
+            source = None
+        if source:
+            require(source["common"] == state["common"], "Original checkout Git identity changed; preserve its assignment")
+            if source["status"] or source["sha"] != (state["candidate"] or state["initial"]["sha"]):
+                require(request.get("source_changes"),
+                        "Describe original checkout changes left in place; transfer copies no source edits")
+        environment = copy.deepcopy(request.get("environment", {}))
+        require(isinstance(environment, dict), "Destination environment must contain factual setup only")
+        if environment:
+            require(environment.get("checkout") == current["checkout"] and environment.get("evidence"),
+                    "Destination environment must name this checkout and its setup evidence")
+        resources = [copy.deepcopy(r) for r in self.mutable_resources(state)
+                     if r["kind"] != "worktree" or r["id"] != state["checkout"]]
+        resources.append({"kind": "worktree", "id": current["checkout"], "mutable": True})
+        self.claim(current["checkout"], resources, state["id"])
+        self.history_checkout(state, evidence, {**request, "source_snapshot": source})
+        for resource in state["resources"]:
+            if resource["kind"] == "worktree" and resource["id"] == state["checkout"]:
+                resource["access"] = "released"
+        destination = next((r for r in state["resources"] if r["kind"] == "worktree" and
+                            r["id"] == current["checkout"]), None)
+        if destination:
+            require(destination["status"] == "active" and destination["owned"] == request["checkout_owned"],
+                    "Destination resource ownership/status differs from its existing assignment")
+            destination["access"] = "active"
+        else:
+            state["resources"].append(self.resource({"kind": "worktree", "id": current["checkout"],
+                "mutable": True, "owned": request["checkout_owned"], "setup": request["reason"]}, state["candidate"]))
+        state.update(checkout=current["checkout"], checkout_owned=request["checkout_owned"],
+                     checkout_assignment={"status": "active", "session": state["session"], "report": evidence},
+                     repository_testing=discover_repository(current["checkout"]), environment=environment)
+        return current
+
+    def history_checkout(self, state, evidence, request):
+        state["history"].append({"checkout": state["checkout"], "checkout_owned": state["checkout_owned"],
+                                 "branch": state["branch"], "initial": copy.deepcopy(state["initial"]),
+                                 "environment": copy.deepcopy(state["environment"]),
+                                 "repository_testing": copy.deepcopy(state["repository_testing"]),
+                                 "checkout_assignment": copy.deepcopy(state.get("checkout_assignment")),
+                                 "checkout_transfer": copy.deepcopy(request), "report": evidence})
+
+    def recover(self, state, session, bindings, evidence, rebind=False, reconcile_candidate=False, checkout=None):
         require(state["phase"] not in ("closed", "abandoned"), "Closed or abandoned runs cannot be recovered")
         require(session and session != state["session"], "Recovery requires a new coordinator session ID")
         self.evidence(state, evidence)
-        self.guard(state)
-        was_paused = state["phase"] == "paused" or (state["phase"] == "blocked" and state.get("resume_phase") == "paused")
+        original = state
+        state = copy.deepcopy(state)
+        phase = state.get("resume_phase") if state["phase"] == "blocked" else state["phase"]
+        was_paused = phase == "paused"
+        active_phase = state.get("paused_phase") if was_paused else phase
         try:
             validate_roles(bindings.get("roles", {}), bindings.get("coordinator", {}), state["policy"], state.get("mode", "work-on"))
             self.capabilities(bindings.get("capabilities", {}), state["policy"])
@@ -651,16 +813,63 @@ class Ledger:
                 authorization = bindings.get("rebind_authorization", {})
                 require(authorization.get("explicit") is True and authorization.get("human_message")
                         and authorization.get("reference"), "Rebinding requires direct human authorization evidence")
-                self.clear_validity(state)
-                target = "review_pending" if state["candidate"] else "development"
-                if was_paused:
-                    state["paused_phase"] = target
-                    state["phase"] = "paused"
-                else:
-                    state["phase"] = target
             else:
                 require(old == new, "Recorded handles unavailable/different: explicit rebind required")
                 require(bindings.get("continuity_evidence"), "Live followup/history continuity evidence required")
+            if checkout:
+                current = self.transfer_checkout(state, checkout, bindings, evidence)
+            else:
+                current = snapshot(state["checkout"])
+                if not self.checkout_claimed(state):
+                    self.claim(state["checkout"], list(self.mutable_resources(state)), state["id"])
+                    self.history_checkout(state, evidence, {"reason": "Explicit continuation reclaimed checkout access"})
+                    state["checkout_assignment"] = {"status": "active", "report": evidence, "session": session}
+                    for resource in state["resources"]:
+                        if resource["kind"] == "worktree" and resource["id"] == state["checkout"]:
+                            resource["access"] = "active"
+            checkpoint = bindings.get("development_checkpoint")
+            if checkpoint:
+                require(active_phase == "development" and not reconcile_candidate,
+                        "Development checkpoint requires unfinished Development, not verification")
+                require(checkpoint.get("roles_idle") is True and checkpoint.get("reason") and
+                        all(checkpoint.get(key) == value for key, value in current.items()),
+                        "Development checkpoint must match the current source snapshot and confirm idle roles")
+                require(current["common"] == state["common"], "Development checkout Git identity changed")
+                git(current["checkout"], "merge-base", "--is-ancestor", state["candidate"] or state["initial"]["sha"], current["sha"])
+                state["history"].append({"development_checkpoint": copy.deepcopy(checkpoint), "report": evidence})
+            else:
+                if reconcile_candidate:
+                    self.reconcile_candidate(state, bindings, evidence, transferred=bool(checkout))
+                expected = state["candidate"] or state["initial"]["sha"]
+                require(current["common"] == state["common"] and not current["status"],
+                        "Cannot recover a dirty checkout or changed Git identity; preserve work and record a Development checkpoint")
+                require(current["sha"] == expected, "Stale candidate: checkout HEAD changed")
+                require(checkout or not state["candidate"] or current["branch"] == state["branch"], "Candidate branch changed")
+            if checkout:
+                state["branch"] = current["branch"] if state["candidate"] else None
+            restart = rebind or bool(checkout)
+            if restart:
+                self.clear_validity(state)
+                stages = state["review_stages"].pop(state["candidate"], None)
+                if stages:
+                    state["history"].append({"review_stages": {state["candidate"]: stages},
+                                             "reason": "Explicit rebind or checkout transfer requires fresh verification",
+                                             "verification_epoch": state.get("verification_epoch", 0),
+                                             "report": evidence})
+                state["verification_epoch"] = state.get("verification_epoch", 0) + 1
+                required = any(item["severity"] in ("P0", "P1", "P2") and
+                               item.get("disposition", "open") == "open" for item in state["findings"])
+                if active_phase == "development":
+                    target = "development"
+                elif required and not reconcile_candidate:
+                    target = "reviewed" if state.get("mode") == "review" else "repair_pending"
+                else:
+                    target = "review_pending" if state["candidate"] else "development"
+                if was_paused:
+                    state.update(phase="paused", paused_phase=target)
+                else:
+                    state["phase"] = target
+            elif not reconcile_candidate:
                 if state["phase"] == "blocked":
                     require(bindings.get("resolved_blocker"), "Describe resolved blocker before recovery")
                     state["phase"] = state["resume_phase"]
@@ -671,6 +880,8 @@ class Ledger:
                                       "recovery_evidence": evidence, "rebind": rebind})
             state.update(session=session, roles=bindings["roles"], coordinator=bindings["coordinator"],
                          capabilities=bindings["capabilities"], approval=None)
+            if state.get("checkout_assignment", {}).get("status") == "active":
+                state["checkout_assignment"]["session"] = session
             if state["phase"] == "approved":
                 state["phase"] = "proposed"
             if state["phase"] == "paused" and state.get("paused_phase") == "approved":
@@ -678,8 +889,12 @@ class Ledger:
             state.pop("blocker", None)
             state.pop("resume_phase", None)
             self.save(state, "recovered with explicit live validation")
+            original.clear()
+            original.update(state)
         except Stop as exc:
-            self.block(state, str(exc))
+            if checkout or reconcile_candidate:
+                raise
+            self.block(original, str(exc))
 
     def add_resource(self, state, resource):
         require(state["phase"] not in ("closed", "blocked"), "Run is closed or blocked")
@@ -979,14 +1194,15 @@ def parser():
     root = argparse.ArgumentParser(description=__doc__)
     subs = root.add_subparsers(dest="command", required=True)
     commands = {}
-    for command in ("init", "prune", "show", "packet", "review-stage", "evidence", "candidate", "begin", "result", "repair", "propose", "approve", "gate", "published", "revise", "pause", "resume", "abandon", "cleanup-check", "record-completed-pr", "release-completed-environment", "recover", "resource", "retire", "close"):
+    for command in ("init", "runs", "prune", "show", "packet", "review-stage", "evidence", "candidate", "begin", "result", "repair", "propose", "approve", "gate", "published", "revise", "pause", "resume", "abandon", "cleanup-check", "record-completed-pr", "release-completed-environment", "release-checkout", "recover", "resource", "retire", "close"):
         sub = commands[command] = subs.add_parser(command)
-        if command not in ("init", "prune"):
+        if command not in ("init", "runs", "prune"):
             sub.add_argument("--run", required=True)
-        if command not in ("show", "prune"):
+        if command not in ("show", "runs", "prune"):
             sub.add_argument("--session", required=True)
     root.add_argument("--state-root", type=Path, help="Private runtime directory outside checkout")
     commands["init"].add_argument("--spec", required=True)
+    commands["runs"].add_argument("--checkout", required=True)
     commands["packet"].add_argument("--role", choices=tuple(ROLES), required=True)
     commands["packet"].add_argument("--specialist")
     commands["review-stage"].add_argument("--action", choices=("plan", "dispatch", "output", "reconcile", "finalize"), required=True)
@@ -1031,6 +1247,12 @@ def parser():
     recovery_evidence.add_argument("--evidence")
     recovery_evidence.add_argument("--evidence-file")
     commands["recover"].add_argument("--rebind", action="store_true")
+    commands["recover"].add_argument("--checkout", help="Explicitly transfer this run to a linked checkout in the same repository")
+    commands["recover"].add_argument("--reconcile-candidate", action="store_true",
+                                     help="Explicitly reconcile a newer authorized descendant and require fresh review")
+    commands["release-checkout"].add_argument("--evidence-file", required=True)
+    commands["release-checkout"].add_argument("--reason", required=True)
+    commands["release-checkout"].add_argument("--confirm-idle-roles", action="store_true")
     commands["resource"].add_argument("--file", required=True)
     commands["retire"].add_argument("--kind", required=True)
     commands["retire"].add_argument("--id", required=True)
@@ -1048,9 +1270,11 @@ def main(argv=None):
                 result = ledger.init(read_json(args.spec), args.session)
             elif args.command == "prune":
                 result = ledger.prune(apply=args.apply)
+            elif args.command == "runs":
+                result = ledger.runs(args.checkout)
             else:
                 state = ledger.load(args.run)
-                if args.command not in ("show", "recover"):
+                if args.command not in ("show", "recover", "release-checkout"):
                     ledger.session(state, args.session)
                 command = args.command
                 if command == "show":
@@ -1104,7 +1328,12 @@ def main(argv=None):
                     result = {"cleanup_pr": state["cleanup_pr"], "phase": state["phase"]}
                 elif command == "recover":
                     evidence = args.evidence or ledger.add_evidence(state, args.evidence_file, "recovery validation")
-                    ledger.recover(state, args.session, read_json(args.bindings), evidence, args.rebind)
+                    ledger.recover(state, args.session, read_json(args.bindings), evidence, args.rebind,
+                                   args.reconcile_candidate, args.checkout)
+                    result = state
+                elif command == "release-checkout":
+                    evidence = ledger.add_evidence(state, args.evidence_file, "completed invocation checkout release")
+                    ledger.release_checkout(state, args.session, evidence, args.confirm_idle_roles, args.reason)
                     result = state
                 elif command == "resource":
                     ledger.add_resource(state, read_json(args.file))
