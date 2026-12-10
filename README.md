@@ -7,6 +7,8 @@ A self-contained Codex plugin for WordPress plugin development, specialist revie
 
 Repository conventions own names, documentation, supported versions, test commands and environments. Review inspects source without editing. Development alone edits candidate source. Testing can change application fixtures. Every verification binds the exact candidate before and after.
 
+New work-on runs in the same chat reuse its existing compatible Docker environment and data. The ledger hands off the environment assignment between completed and fresh runs; starting the skill again does not require another stack.
+
 ## Install
 
 Requires Codex with native independent subagents, Python 3.9+, Git and macOS/Linux. Model preferences are non-blocking. Add the Git marketplace and install:

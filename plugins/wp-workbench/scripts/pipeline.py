@@ -224,7 +224,7 @@ class Ledger:
         current = snapshot(checkout)
         return [{"id": other["id"], "state_root": str(root), "local": root == self.root,
                  "mode": other.get("mode", "work-on"), "request": other.get("request"),
-                 "phase": other["phase"], "checkout": other["checkout"],
+                 "phase": other["phase"], "checkout": other["checkout"], "chat_id": other.get("chat_id"),
                  "candidate": other.get("candidate"), "checkout_claimed": self.checkout_claimed(other),
                  "same_checkout": other["checkout"] == current["checkout"],
                  "resources": [{"kind": r["kind"], "id": r["id"]} for r in self.mutable_resources(other)]}
@@ -260,6 +260,8 @@ class Ledger:
 
     def init(self, spec, session):
         require(session, "Coordinator session ID is required")
+        require(spec.get("chat_id") is None or
+                (isinstance(spec["chat_id"], str) and spec["chat_id"].strip()), "Chat ID must be nonempty text")
         require(spec.get("request") and spec.get("acceptance"), "Request and acceptance criteria required")
         caps = spec.get("capabilities", {})
         self.capabilities(caps, spec.get("policy", {}))
@@ -297,7 +299,7 @@ class Ledger:
                  "capabilities": caps, "policy": spec.get("policy", {}), "resources": resources, "evidence": {},
                  "development_reports": [], "review": None, "testing": None,
                  "proposal": None, "approval": None, "existing_pr": None, "events": [], "history": [],
-                 "created": now(), "mode": mode, "configuration": config,
+                 "created": now(), "mode": mode, "configuration": config, "chat_id": spec.get("chat_id"),
                  "round_override": spec.get("round_override"), "budget": None,
                  "findings": [], "review_stages": {}, "round_history": [],
                  "verification_epoch": 0,
@@ -339,6 +341,9 @@ class Ledger:
     def guard(self, state):
         try:
             require(self.checkout_claimed(state), "Checkout assignment released; explicitly recover before more phase work")
+            for resource in self.mutable_resources(state):
+                if resource["kind"] != "worktree":
+                    self.environment_unshared(state, resource)
             current = snapshot(state["checkout"])
             require(current["common"] == state["common"], "Checkout Git identity changed")
             require(not current["status"], "Unexpected tracked/untracked source mutation")
@@ -404,6 +409,9 @@ class Ledger:
     def candidate(self, state, sha, agent, report):
         require(state["phase"] == "development", "Only Development can submit a candidate now")
         self.agent(state, "development", agent)
+        for resource in self.mutable_resources(state):
+            if resource["kind"] != "worktree":
+                self.environment_unshared(state, resource)
         self.evidence(state, report)
         require(SHA.fullmatch(sha), "Candidate must be a full commit SHA")
         current = snapshot(state["checkout"])
@@ -904,6 +912,66 @@ class Ledger:
         state["resources"].append(value)
         self.save(state, "resource registered")
 
+    def environment_unshared(self, state, resource, excluding=()):
+        for root, other in self.claimed_runs():
+            if root == self.root and other["id"] in (state["id"], *excluding):
+                continue
+            require(not any(r["status"] == "active" and
+                            (r["kind"], r["id"]) == (resource["kind"], resource["id"])
+                            for r in other["resources"]),
+                    "Environment has another active assignment; reconcile handoff before use or cleanup")
+
+    def reuse_environment(self, state, value, report):
+        require(state["phase"] == "development" and state["candidate"] is None,
+                "Reuse environments before dispatching a fresh run")
+        require(value.get("roles_idle") is True, "Confirm source and destination roles idle")
+        chat = value.get("chat_id")
+        require(chat and state.get("chat_id") == chat, "Environment reuse requires the same chat")
+        source = self.load(value["from_run"])
+        require(source["id"] != state["id"] and source["phase"] in ("verified", "reviewed", "published"),
+                "Only a completed invocation can hand off its environment")
+        require((source.get("chat_id") or value.get("source_chat_id")) == chat,
+                "Source environment must belong to the same chat")
+        require(not self.checkout_claimed(source), "Source invocation must release its checkout before reuse")
+        require(source["common"] == state["common"], "Environment reuse requires the same Git repository")
+        environment = value.get("environment", {})
+        require(environment.get("checkout") == state["checkout"] and environment.get("evidence"),
+                "Verify existing environment mounts and compatibility with the destination checkout")
+        resource = next((r for r in source["resources"]
+                         if (r["kind"], r["id"]) == (value.get("kind"), value.get("id"))), None)
+        require(resource and resource["kind"] != "worktree" and resource["mutable"],
+                "A recorded mutable application environment is required")
+        existing = next((r for r in state["resources"]
+                         if (r["kind"], r["id"]) == (resource["kind"], resource["id"])), None)
+        if resource["status"] == "transferred":
+            require(resource.get("handoff", {}).get("to_run") == state["id"] and existing and
+                    existing.get("inheritance", {}).get("from_run") == source["id"],
+                    "Environment was already transferred to another run")
+            return
+        require(resource["status"] == "active", "Source environment assignment must be active")
+        require(not existing or (existing["status"] == "active" and
+                                  existing.get("inheritance", {}).get("from_run") == source["id"]),
+                "Destination environment is already registered differently")
+        self.evidence(state, report)
+        self.environment_unshared(state, resource, excluding=(source["id"],))
+        if not existing:
+            inherited = copy.deepcopy(resource)
+            inherited.update(candidate=None, additional_environment=False,
+                             inheritance={"from_run": source["id"], "chat_id": chat, "report": report,
+                                          "resource": copy.deepcopy(resource),
+                                          "environment": copy.deepcopy(source.get("environment", {}))})
+            state["resources"].append(inherited)
+            state["environment"] = copy.deepcopy(environment)
+            # Save the destination claim first: interruption leaves two protected claims, never none.
+            self.save(state, "existing chat environment inherited; runtime and fixtures preserved")
+        source["chat_id"] = chat
+        resource.update(status="transferred", handoff={"to_run": state["id"], "report": report,
+                                                       "recorded": now()})
+        source["history"].append({"environment_handoff": copy.deepcopy(resource["handoff"]),
+                                  "environment": source.get("environment", {})})
+        source["environment"] = {}
+        self.save(source, "environment assignment handed off to a new run in the same chat; no teardown")
+
     def abandon(self, state, message, reference, explicit):
         require(state["phase"] in ("development", "review_pending", "review", "testing_pending", "testing",
                                   "repair_pending", "verified", "reviewed", "proposed", "approved", "published", "paused", "blocked"),
@@ -954,6 +1022,7 @@ class Ledger:
         resource = next((r for r in state["resources"]
                          if r["id"] == resource_id and r["kind"] != "worktree"), None)
         require(resource and resource["status"] == "active", "Active environment assignment required")
+        self.environment_unshared(state, resource)
         revision = state.get("candidate", "")
         require(isinstance(revision, str) and SHA.fullmatch(revision), "Recorded candidate revision required")
         checkout = Path(state["checkout"])
@@ -993,6 +1062,9 @@ class Ledger:
         self.save(state, "completed environment assignment released; task and publishing permissions preserved")
 
     def cleanup_check(self, state):
+        for resource in state["resources"]:
+            if resource["kind"] != "worktree" and resource["owned"] and resource["status"] == "active":
+                self.environment_unshared(state, resource)
         phase = state["phase"]
         if phase == "abandoned":
             request = state.get("abandonment_request", {})
@@ -1194,7 +1266,7 @@ def parser():
     root = argparse.ArgumentParser(description=__doc__)
     subs = root.add_subparsers(dest="command", required=True)
     commands = {}
-    for command in ("init", "runs", "prune", "show", "packet", "review-stage", "evidence", "candidate", "begin", "result", "repair", "propose", "approve", "gate", "published", "revise", "pause", "resume", "abandon", "cleanup-check", "record-completed-pr", "release-completed-environment", "release-checkout", "recover", "resource", "retire", "close"):
+    for command in ("init", "runs", "prune", "show", "packet", "review-stage", "evidence", "candidate", "begin", "result", "repair", "propose", "approve", "gate", "published", "revise", "pause", "resume", "abandon", "cleanup-check", "record-completed-pr", "release-completed-environment", "release-checkout", "recover", "resource", "reuse-environment", "retire", "close"):
         sub = commands[command] = subs.add_parser(command)
         if command not in ("init", "runs", "prune"):
             sub.add_argument("--run", required=True)
@@ -1254,6 +1326,8 @@ def parser():
     commands["release-checkout"].add_argument("--reason", required=True)
     commands["release-checkout"].add_argument("--confirm-idle-roles", action="store_true")
     commands["resource"].add_argument("--file", required=True)
+    commands["reuse-environment"].add_argument("--file", required=True, help="Observed same-chat environment handoff JSON")
+    commands["reuse-environment"].add_argument("--report", required=True)
     commands["retire"].add_argument("--kind", required=True)
     commands["retire"].add_argument("--id", required=True)
     commands["retire"].add_argument("--preserve-checkout", action="store_true")
@@ -1337,6 +1411,9 @@ def main(argv=None):
                     result = state
                 elif command == "resource":
                     ledger.add_resource(state, read_json(args.file))
+                    result = state
+                elif command == "reuse-environment":
+                    ledger.reuse_environment(state, read_json(args.file), args.report)
                     result = state
                 elif command == "retire":
                     ledger.retire(state, args.kind, args.id, args.report, args.preserve_checkout)

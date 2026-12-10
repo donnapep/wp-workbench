@@ -16,7 +16,36 @@ Choose from the actual human request:
 - A request to continue a selected run uses `recover --run ID`, retaining its request, history and budget. A direct request to continue here authorizes the necessary session/checkout handoff and lost-role replacement when clear from context; record that request rather than asking again. Ask only when run/task selection or authorization is ambiguous.
 - A completed `verified`, `reviewed` or `published` invocation can release only its checkout access with `release-checkout --run ID --session TOKEN --evidence-file PRIVATE_COMPLETION_REPORT --reason REASON --confirm-idle-roles`. Observe all roles/specialists stopped or idle first. This operation works from a new coordinator and does not require stale HEAD to be restored: it makes no new verification claim. It preserves run phase, candidates, history, PR identity, owned resources and environment leases. It does not abandon, close, retire, delete or tear down anything. Active, paused, blocked and approval-pending invocations cannot release through this command.
 
-Use `release-checkout` when a completed invocation no longer needs its location, including at the end of an entrypoint after final verification and report preparation. Later distinct work may then initialize there. Legacy completed records can use the same explicit release. New runs cannot silently take claimed environments: preserve those leases and use a separate isolated environment, or explicitly recover the owning run. No environment is implicitly borrowed or retargeted by releasing a checkout.
+Use `release-checkout` when a completed invocation no longer needs its location, including at the end of an entrypoint after final verification and report preparation. Later distinct work may then initialize there. Completed records can use the same explicit release. Environment leases stay intact until the explicit same-chat handoff below; releasing a checkout does not retarget an environment. Do not create another stack merely to bypass its lease.
+
+## Reuse a chat's environment
+
+Record the stable native `chat_id` in each new init spec; it is separate from per-invocation coordinator/session/role handles. Use native chat context or supported chat tools, never Codex databases. Discover prior same-chat assignments with `runs`, plus the repository-owned environment registry and actual Docker configuration. Use the most recent active assignment, not a historical transferred one.
+
+Initialize distinct work without its predecessor's claimed environment. Before dispatching roles, copy observed setup/ownership/compatibility evidence into the new run with `evidence`, then run `reuse-environment --run NEW_RUN --session NEW_SESSION --file PRIVATE_HANDOFF_JSON --report NEW_EVIDENCE_ID`. The JSON contains:
+
+```json
+{
+  "from_run": "COMPLETED_SOURCE_RUN",
+  "kind": "environment",
+  "id": "EXACT_EXISTING_ENVIRONMENT_ID",
+  "chat_id": "SAME_NATIVE_CHAT_ID",
+  "roles_idle": true,
+  "environment": {
+    "checkout": "/absolute/destination-checkout",
+    "evidence": "Observed project/configuration, source mounts, URLs and compatibility",
+    "urls": ["http://existing-site.test"],
+    "commands": ["Actual repository setup command with the existing project/configuration"],
+    "fixtures": "Inherited database and factual configuration"
+  }
+}
+```
+
+`kind` and `id` must exactly match the source environment resource. The source must be local to this ledger, in the same chat and Git repository, completed (`verified`, `reviewed` or `published`) and have released its checkout. The destination must be a fresh work-on run in Development with no candidate. Verify all roles idle and actual source mounts, configuration and compatibility. If an older record lacks `chat_id`, supply `source_chat_id` only after independently observing its native chat identity and recording that evidence; never infer it from a coordinator label.
+
+The command preserves the real Docker project and data; it executes no Docker commands. It copies resource identity, ownership and setup history to the new run, marks the old assignment `transferred`, and archives/clears old environment setup so recovery cannot silently use stale URLs. Owned stays owned; borrowed stays borrowed. Transfer each recorded resource belonging to the reused environment. Candidate evidence, roles, budgets and PR permissions do not transfer. Update the repository registry's current run assignment where applicable without changing its project identity or data.
+
+The destination claim is saved before the source relinquishes its assignment. An interrupted command leaves both claims protected from new assignment and cleanup; retry the same handoff to finish it. Never dispatch roles after an unsuccessful handoff. Only the current active assignment may authorize eventual teardown; old transferred assignments are historical. An unrelated active claim remains a blocker.
 
 ## Initialization
 
@@ -25,6 +54,7 @@ Use an assigned checkout and full base SHA. `init` never makes commits or edits 
 ```json
 {
   "mode": "work-on",
+  "chat_id": "STABLE_NATIVE_CHAT_ID",
   "request": "Original user request",
   "acceptance": ["Observable expected behavior"],
   "repository": "/absolute/repository",

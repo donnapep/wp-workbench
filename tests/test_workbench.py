@@ -2,6 +2,8 @@
 import copy
 import datetime
 import json
+import os
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -181,6 +183,109 @@ class WorkbenchTests(fixtures.PipelineTests):
             self.call("repair", "development-agent", self.eid)
         with self.assertRaisesRegex(p.Stop, "Phase order"):
             self.call("begin", "testing", "testing-agent")
+
+    def prepare_environment_reuse(self, owned=True):
+        self.call("add_resource", {"id": "chat-compose", "kind": "environment", "owned": owned,
+                                   "mutable": True, "setup": "Existing Compose project and retained database"})
+        self.verified()
+        self.call("release_checkout", "coordinator", self.eid, True, "Completed run; all roles idle")
+        spec = {**self.spec, "chat_id": "native-chat-a"}
+        with self.ledger.locked():
+            target = self.ledger.init(spec, "new-invocation")
+            report = self.ledger.add_evidence(target, self.report_file, "Observed environment compatibility")
+        request = {"from_run": self.state["id"], "kind": "environment", "id": "chat-compose",
+                   "chat_id": "native-chat-a", "source_chat_id": "native-chat-a", "roles_idle": True,
+                   "environment": {"checkout": target["checkout"], "evidence": "Observed existing mounts and URLs",
+                                   "urls": ["http://existing.test"], "fixtures": "Retain database"}}
+        return target, report, request
+
+    def test_sequential_runs_reuse_environment_and_transfer_cleanup_ownership(self):
+        # Repeated invocations must keep the same runtime while leaving old candidates and budgets intact.
+        target, report, request = self.prepare_environment_reuse()
+        previous = copy.deepcopy(self.state)
+        request_file = self.root / "reuse.json"
+        request_file.write_text(json.dumps(request))
+        config_file = self.root / "config.json"
+        config_file.write_text('{"external_state_roots": []}')
+        result = subprocess.run([sys.executable, "-B", str(Path(p.__file__)), "--state-root", str(self.ledger.root),
+                                 "reuse-environment", "--run", target["id"], "--session", "new-invocation",
+                                 "--file", str(request_file), "--report", report], capture_output=True, text=True,
+                                env={**os.environ, "WP_WORKBENCH_CONFIG": str(config_file)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        target = json.loads(result.stdout)
+        source = self.ledger.load(self.state["id"])
+        self.assertEqual(source["candidate"], previous["candidate"])
+        self.assertEqual(source["budget"], previous["budget"])
+        self.assertEqual(source["resources"][0]["status"], "transferred")
+        self.assertEqual(source["resources"][0]["handoff"]["to_run"], target["id"])
+        self.assertEqual(target["resources"][0]["id"], "chat-compose")
+        self.assertTrue(target["resources"][0]["owned"])
+        self.assertIsNone(target["budget"])
+        self.assertEqual(target["environment"]["urls"], ["http://existing.test"])
+        self.state, self.eid = target, report
+        self.verified()
+        self.call("release_checkout", "coordinator", self.eid, True, "Second run complete; roles idle")
+        with self.ledger.locked():
+            third = self.ledger.init({**self.spec, "chat_id": "native-chat-a"}, "third-invocation")
+            evidence = self.ledger.add_evidence(third, self.report_file, "Same environment observed again")
+            self.ledger.reuse_environment(third, {**request, "from_run": target["id"]}, evidence)
+        self.assertEqual(third["resources"][0]["id"], "chat-compose")
+        self.assertEqual(self.ledger.load(target["id"])["resources"][0]["status"], "transferred")
+        self.state = self.ledger.load(target["id"])
+        with self.assertRaisesRegex(p.Stop, "active owned resource"):
+            self.call("abandon", "Task abandoned", "Direct fixture request", True)
+            self.call("retire", "environment", "chat-compose", report)
+
+    def test_environment_reuse_rejects_other_chats_and_unfinished_or_incompatible_sources(self):
+        # A new invocation must not steal another chat's stack or an environment still in use.
+        target, report, request = self.prepare_environment_reuse()
+        source = self.ledger.load(self.state["id"])
+        target_before = copy.deepcopy(target)
+        cases = [({"chat_id": "native-chat-b"}, {}, "same chat"),
+                 ({"source_chat_id": "native-chat-b"}, {}, "same chat"),
+                 ({"roles_idle": False}, {}, "idle"),
+                 ({}, {"phase": "blocked"}, "completed"),
+                 ({}, {"chat_id": "native-chat-b"}, "same chat"),
+                 ({}, {"common": "/another-repository/.git"}, "same Git repository"),
+                 ({}, {"checkout_assignment": {"status": "active"}}, "release its checkout"),
+                 ({"environment": {"checkout": "/different", "evidence": "Wrong mount"}}, {}, "mounts")]
+        for overrides, changes, message in cases:
+            with self.subTest(message=message, changes=changes):
+                p.atomic(self.ledger.directory(source["id"]) / "state.json", {**source, **changes})
+                with self.ledger.locked(), self.assertRaisesRegex(p.Stop, message):
+                    self.ledger.reuse_environment(target, {**request, **overrides}, report)
+                self.assertEqual(target, target_before)
+                self.assertEqual(self.ledger.load(source["id"]), {**source, **changes})
+
+    def test_interrupted_environment_handoff_preserves_claims_and_can_finish(self):
+        # A crash between the two record saves must leave conflicting claims protected and permit retry.
+        target, report, request = self.prepare_environment_reuse()
+        original = self.ledger.load(self.state["id"])
+        with self.ledger.locked():
+            self.ledger.reuse_environment(target, request, report)
+        p.atomic(self.ledger.directory(original["id"]) / "state.json", original)
+        with self.ledger.locked(), self.assertRaisesRegex(p.Stop, "another active assignment"):
+            self.ledger.candidate(target, self.git(self.repo, "rev-parse", "HEAD"), "development-agent", report)
+        self.state = copy.deepcopy(original)
+        self.abandon()
+        with self.assertRaisesRegex(p.Stop, "another active assignment"):
+            self.call("cleanup_check")
+        p.atomic(self.ledger.directory(original["id"]) / "state.json", original)
+        with self.ledger.locked():
+            self.ledger.reuse_environment(target, request, report)
+        self.assertEqual(len(target["resources"]), 1)
+        self.assertEqual(self.ledger.load(original["id"])["resources"][0]["status"], "transferred")
+
+    def test_borrowed_environment_stays_borrowed_after_reuse(self):
+        # Reusing a primary or borrowed stack must not grant a new run permission to destroy it.
+        target, report, request = self.prepare_environment_reuse(owned=False)
+        with self.ledger.locked():
+            self.ledger.reuse_environment(target, request, report)
+        self.assertFalse(target["resources"][0]["owned"])
+        self.state = target
+        self.abandon()
+        with self.assertRaisesRegex(p.Stop, "active owned resource"):
+            self.call("retire", "environment", "chat-compose", report)
 
     def test_external_claims_and_state_location_protect_existing_work(self):
         # New runs may not take an externally claimed checkout or mutable environment, or write runtime into source.
