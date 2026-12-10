@@ -1,8 +1,8 @@
 # WP Workbench
 
-A self-contained Codex plugin for WordPress plugin development, specialist review and testing. It packages two explicit entrypoints and a private procedural ledger. No Automattic plugin, daemon, external model runner or WordPress checkout is required to install it.
+A self-contained Codex plugin for WordPress plugin development, specialist review and testing. It packages two explicit entrypoints and a private procedural ledger. No additional plugin, daemon, external model runner or WordPress checkout is required to install it.
 
-- **`$wp-workbench:work-on`** coordinates independent Development, Review and Testing, reusing their contexts for bounded repairs. It ends with one consolidated report.
+- **`$wp-workbench:work-on`** coordinates independent Development, Review and Testing, reusing their contexts for bounded repairs. It ends with a brief summary in the main chat: root cause, solution and outstanding items for bugs; what changed and why, and outstanding items for enhancements. The final writing pass uses the available bro skill.
 - **`$wp-workbench:review`** reviews one existing branch or PR through a lead, selected specialists and an independent critic. It does not develop or automatically fix findings.
 
 Repository conventions own names, documentation, supported versions, test commands and environments. Review inspects source without editing. Development alone edits candidate source. Testing can change application fixtures. Every verification binds the exact candidate before and after.
@@ -33,7 +33,7 @@ $wp-workbench:work-on https://github.com/example/plugin/issues/123
 $wp-workbench:review https://github.com/example/plugin/pull/124
 ```
 
-A bare issue URL does not activate work-on. A pre-existing user-authorized triage fix handoff may explicitly load it; review remains explicit-only. The coordinator stays in the current chat. PR publishing is a separate requested action under applicable concrete approval rules; neither entrypoint automatically prepares or opens a PR.
+A bare issue URL does not activate work-on. A user-authorized triage fix handoff may explicitly load it; review remains explicit-only. The coordinator stays in the current chat. PR publishing is a separate requested action under applicable concrete approval rules; neither entrypoint automatically prepares or opens a PR.
 
 ## Models and evidence
 
@@ -46,7 +46,7 @@ A bare issue URL does not activate work-on. A pre-existing user-authorized triag
 
 [Machine configuration and task overrides](docs/configuration.md) can change these requests. Available host settings may differ; disclose observed differences without inspecting session databases. The ledger records facts and claims; it cannot sandbox agents, authenticate humans or prove tool observations.
 
-Run records, screenshots, reports, configuration and resource assignments stay outside the checkout. The default state directory is `~/.local/state/wp-workbench`, separate from legacy work-on records. Legacy active claims are checked before assignment; old runs keep their original implementation and records. No automatic migration occurs.
+Run records, screenshots, reports, configuration and resource assignments stay outside the checkout. The default state directory is `~/.local/state/wp-workbench`. Optional external state directories can be configured to check shared resource claims before assignment.
 
 ## Review and round limits
 
@@ -59,7 +59,7 @@ Initial relevant diff size determines 3–12 candidate rounds. Initial candidate
 - [Coordinator workflow](plugins/wp-workbench/references/workflow.md)
 - [Ledger CLI, approval and recovery](plugins/wp-workbench/references/ledger.md)
 - [Independent cleanup and retention](plugins/wp-workbench/references/cleanup.md)
-- [Installation transition and rollback](docs/transition.md)
+- [Installation and updates](docs/installation.md)
 - [Verification scope and live-host checks](docs/verification.md)
 - [Licensing and upstream adaptations](THIRD_PARTY_NOTICES.md)
 

@@ -40,8 +40,8 @@ def configuration(overrides=None, machine=None):
     timeout = config.setdefault("specialist_timeout_seconds", 1200)
     if type(timeout) is not int or timeout < 1:
         raise ValueError("Specialist timeout must be positive seconds")
-    roots = config.setdefault("legacy_roots", [str(Path.home() / ".local/share/codex-pipeline")])
-    config["legacy_roots"] = [str(Path(root).expanduser().resolve()) for root in roots]
+    roots = config.setdefault("external_state_roots", [])
+    config["external_state_roots"] = [str(Path(root).expanduser().resolve()) for root in roots]
     return config
 
 

@@ -4,7 +4,7 @@ Python 3.9+, Git and POSIX flock (macOS/Linux); standard library only. This is a
 
 Resolve the installed plugin root from the active skill, then run `python3 -B PLUGIN_ROOT/scripts/runtime.py --repository ABSOLUTE_CHECKOUT`. Do not assume the current directory or an exported root. Run ledger commands using `python3 -B PLUGIN_ROOT/scripts/pipeline.py`. `--state-root DIRECTORY` is an optional global argument before the subcommand; normally configuration uses the default external root. State is `WP_WORKBENCH_STATE`, else `${XDG_STATE_HOME:-~/.local/state}/wp-workbench`. Machine config is `WP_WORKBENCH_CONFIG`, else `${XDG_CONFIG_HOME:-~/.config}/wp-workbench/config.json`. Defaults and task overrides are documented in the repository's docs/configuration.md.
 
-Directories use 0700; records/evidence use 0600. Updates are locked, atomically replaced and fsynced. Keep caller-authored input files private too. Init checks configured legacy claims under their existing lock, without migration. A missing/unknown legacy lock or record requires reconciliation. No source/runtime data should be stored in the plugin installation or candidate checkout.
+Directories use 0700; records/evidence use 0600. Updates are locked, atomically replaced and fsynced. Keep caller-authored input files private too. Init checks configured external resource claims under their existing lock. A missing/unknown external lock or record requires reconciliation. No source/runtime data should be stored in the plugin installation or candidate checkout.
 
 ## Select new work or continuation
 

@@ -26,7 +26,7 @@ class PipelineTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.repo = self.new_repo("repo-a")
-        self.ledger = p.Ledger(self.root / "ledger", config={"legacy_roots": []})
+        self.ledger = p.Ledger(self.root / "ledger", config={"external_state_roots": []})
         self.spec = self.make_spec(self.repo)
         with self.ledger.locked():
             self.state = self.ledger.init(self.spec, "session-one")
@@ -626,7 +626,7 @@ class PipelineTests(unittest.TestCase):
         bindings_file = self.root / "bindings.json"
         bindings_file.write_text(json.dumps(bindings))
         config_file = self.root / "config.json"
-        config_file.write_text('{"legacy_roots": []}')
+        config_file.write_text('{"external_state_roots": []}')
         environment = {**os.environ, "WP_WORKBENCH_CONFIG": str(config_file)}
         command = [sys.executable, "-B", str(Path(p.__file__).resolve()), "--state-root", str(self.ledger.root)]
         listed = subprocess.run([*command, "runs", "--checkout", str(destination)], cwd=destination,
@@ -652,10 +652,10 @@ class PipelineTests(unittest.TestCase):
     def test_transfer_respects_configured_external_checkout_claims(self):
         self.verified()
         destination = self.linked_checkout()
-        external = p.Ledger(self.root / "external-ledger", config={"legacy_roots": []})
+        external = p.Ledger(self.root / "external-ledger", config={"external_state_roots": []})
         with external.locked():
             other = external.init(self.make_spec(destination), "external-session")
-        self.ledger.config["legacy_roots"] = [str(external.root)]
+        self.ledger.config["external_state_roots"] = [str(external.root)]
         previous = copy.deepcopy(self.state)
         with self.assertRaisesRegex(p.Stop, "claimed"):
             self.call("recover", "new-session", self.transfer_bindings(destination), self.eid, checkout=str(destination))
@@ -1047,7 +1047,7 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(p.Stop):
             self.call("cleanup_check")
 
-    def legacy_artifacts(self, name="old-request", **overrides):
+    def linked_artifacts(self, name="linked-request", **overrides):
         directory = self.ledger.root / "requests" / name
         directory.mkdir(parents=True)
         control = {"run": self.state["id"], "folder": str(directory.resolve())}
@@ -1056,10 +1056,10 @@ class PipelineTests(unittest.TestCase):
         (directory / "original-report.log").write_text("Full original report")
         return directory
 
-    def test_retention_includes_owned_legacy_artifacts_only_after_completion(self):
+    def test_retention_includes_owned_linked_artifacts_only_after_completion(self):
         completed = p.datetime.datetime(2026, 1, 1, tzinfo=p.datetime.timezone.utc)
-        artifacts = self.legacy_artifacts()
-        unrelated = self.legacy_artifacts("unrelated", run="other-run")
+        artifacts = self.linked_artifacts()
+        unrelated = self.linked_artifacts("unrelated", run="other-run")
         self.prune_at(completed + p.datetime.timedelta(days=200))
         self.assertTrue(artifacts.exists())
         directory = self.terminal_fixture(completed)
@@ -1075,23 +1075,23 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(directory.exists())
         self.assertTrue(unrelated.exists())
 
-    def test_retention_deletes_run_working_files_and_directly_expired_legacy_files(self):
+    def test_retention_deletes_run_working_files_and_directly_expired_linked_files(self):
         completed = p.datetime.datetime(2026, 1, 1, tzinfo=p.datetime.timezone.utc)
         directory = self.ledger.directory(self.state["id"])
         self.assertEqual(p.read_json(directory / "files" / "spec.json"), self.spec)
         source = directory / "files" / "original-report.log"
         source.write_text("Run-owned original report")
         self.call("add_evidence", source, "run-owned source")
-        artifacts = self.legacy_artifacts()
+        artifacts = self.linked_artifacts()
         self.terminal_fixture(completed)
         self.prune_at(completed + p.datetime.timedelta(days=91))
         self.assertFalse(directory.exists())
         self.assertFalse(artifacts.exists())
         self.assertTrue(self.report_file.exists())  # Unowned caller inputs are never deleted.
 
-    def test_retention_preserves_unsafe_or_mismatched_legacy_artifacts(self):
+    def test_retention_preserves_unsafe_or_mismatched_linked_artifacts(self):
         completed = p.datetime.datetime(2026, 1, 1, tzinfo=p.datetime.timezone.utc)
-        artifacts = self.legacy_artifacts(folder="/unowned/path")
+        artifacts = self.linked_artifacts(folder="/unowned/path")
         directory = self.terminal_fixture(completed)
         self.assertEqual(self.prune_at(completed + p.datetime.timedelta(days=91))["actions"], [])
         self.assertTrue(directory.exists())
@@ -1171,7 +1171,7 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(directory.exists())
         self.assertEqual(self.prune_at(completed + p.datetime.timedelta(days=100))["actions"], [])
 
-    def test_retention_preserves_protected_phases_and_legacy_closed_records(self):
+    def test_retention_preserves_protected_phases_and_unattested_closed_records(self):
         old = p.datetime.datetime(2020, 1, 1, tzinfo=p.datetime.timezone.utc)
         self.state["terminal"] = {"outcome": "abandoned", "attested": True, "reference": "fixture",
                                   "completed_at": old.isoformat(), "report": self.eid}

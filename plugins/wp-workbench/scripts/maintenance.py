@@ -4,11 +4,11 @@ from pathlib import Path
 from runtime import configuration, state_root
 
 
-def inventory(root=None, legacy_roots=None):
+def inventory(root=None, external_state_roots=None):
     primary = Path(root or state_root()).resolve()
     roots = [("wp-workbench", primary)]
-    roots.extend(("legacy", Path(path).expanduser().resolve()) for path in (
-        configuration()["legacy_roots"] if legacy_roots is None else legacy_roots))
+    roots.extend(("external", Path(path).expanduser().resolve()) for path in (
+        configuration()["external_state_roots"] if external_state_roots is None else external_state_roots))
     result = []
     for implementation, directory in roots:
         runs = directory / "runs"

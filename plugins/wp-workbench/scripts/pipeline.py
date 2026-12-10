@@ -141,18 +141,18 @@ class Ledger:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "a+") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX)
-            # Serialize against existing legacy writers without changing legacy files.
+            # Serialize against configured external ledgers without changing their files.
             with contextlib.ExitStack() as stack:
-                for root in sorted(self.config.get("legacy_roots", [])):
-                    legacy = Path(root).resolve()
-                    require(legacy != self.root, "Legacy state root cannot equal new state root")
-                    if not legacy.exists():
+                for root in sorted(self.config.get("external_state_roots", [])):
+                    external = Path(root).resolve()
+                    require(external != self.root, "External state root cannot equal new state root")
+                    if not external.exists():
                         continue
-                    require(not Path(root).is_symlink(), "Legacy root is symlinked; reconcile before assigning resources")
-                    lock = legacy / ".lock"
-                    require(lock.is_file() and not lock.is_symlink(), "Legacy lock unavailable; preserve claims")
-                    legacy_stream = stack.enter_context(lock.open("r"))
-                    fcntl.flock(legacy_stream, fcntl.LOCK_EX)
+                    require(not Path(root).is_symlink(), "External root is symlinked; reconcile before assigning resources")
+                    lock = external / ".lock"
+                    require(lock.is_file() and not lock.is_symlink(), "External lock unavailable; preserve claims")
+                    external_stream = stack.enter_context(lock.open("r"))
+                    fcntl.flock(external_stream, fcntl.LOCK_EX)
                 yield
 
     def directory(self, run):
@@ -193,17 +193,17 @@ class Ledger:
 
     def claimed_runs(self):
         others = [(self.root, state) for state in self.active_runs()]
-        for root in self.config.get("legacy_roots", []):
+        for root in self.config.get("external_state_roots", []):
             directory = Path(root) / "runs"
             if not directory.exists():
                 continue
-            require(not directory.is_symlink(), "Legacy runs directory is symlinked")
+            require(not directory.is_symlink(), "External runs directory is symlinked")
             for path in directory.iterdir():
-                require(path.is_dir() and not path.is_symlink(), "Unknown legacy run path; reconcile claims")
+                require(path.is_dir() and not path.is_symlink(), "Unknown external run path; reconcile claims")
                 record = path / "state.json"
-                require(record.is_file() and not record.is_symlink(), "Legacy state missing or symlinked")
+                require(record.is_file() and not record.is_symlink(), "External state missing or symlinked")
                 other = read_json(record)
-                require(other.get("schema") == 1 and other.get("phase"), "Unknown legacy state; preserve claims")
+                require(other.get("schema") == 1 and other.get("phase"), "Unknown external state; preserve claims")
                 if other["phase"] != "closed":
                     others.append((Path(root).resolve(), other))
         return others
@@ -1106,8 +1106,8 @@ class Ledger:
                         "Symlink, mount or unsupported file in run; preserved")
         require(shutil.rmtree.avoids_symlink_attacks, "Safe recursive removal unavailable on this runtime")
 
-    def legacy_artifacts(self, run):
-        """Recognize only old request folders whose control file binds this run and path."""
+    def linked_artifacts(self, run):
+        """Recognize only linked artifact folders whose control file binds this run and path."""
         parent = self.root / "requests"
         require(not parent.is_symlink(), "Symlink requests directory preserved")
         if not parent.exists():
@@ -1125,7 +1125,7 @@ class Ledger:
                 continue
             if not isinstance(owner, dict) or owner.get("run") != run:
                 continue
-            require(owner.get("folder") == str(directory.resolve()), "Legacy artifact ownership path mismatch")
+            require(owner.get("folder") == str(directory.resolve()), "External artifact ownership path mismatch")
             self.safe_retention_tree(directory, parent)
             result.append(directory)
         return result
@@ -1161,7 +1161,7 @@ class Ledger:
                 age = current - completed
                 if age < datetime.timedelta(days=30):
                     continue
-                artifacts = self.legacy_artifacts(state["id"])
+                artifacts = self.linked_artifacts(state["id"])
                 action = "remove" if age >= datetime.timedelta(days=90) else "compact"
                 if (action == "compact" and not artifacts and state.get("record_type") == "summary" and
                         {item.name for item in directory.iterdir()} == {"state.json"}):

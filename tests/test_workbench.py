@@ -182,21 +182,21 @@ class WorkbenchTests(fixtures.PipelineTests):
         with self.assertRaisesRegex(p.Stop, "Phase order"):
             self.call("begin", "testing", "testing-agent")
 
-    def test_legacy_claims_and_external_state_protect_existing_work(self):
-        # New runs may not take a legacy-owned checkout or mutable environment, or write runtime into source.
-        legacy = self.root / "legacy"
-        (legacy / "runs" / "old").mkdir(parents=True)
-        (legacy / ".lock").touch()
+    def test_external_claims_and_state_location_protect_existing_work(self):
+        # New runs may not take an externally claimed checkout or mutable environment, or write runtime into source.
+        external = self.root / "external"
+        (external / "runs" / "old").mkdir(parents=True)
+        (external / ".lock").touch()
         old = {"schema": 1, "id": "old", "phase": "paused", "checkout": str(self.repo), "resources": []}
-        path = legacy / "runs/old/state.json"
+        path = external / "runs/old/state.json"
         path.write_text(json.dumps(old))
-        ledger = p.Ledger(self.root / "new-ledger", config={"legacy_roots": [str(legacy)]})
+        ledger = p.Ledger(self.root / "new-ledger", config={"external_state_roots": [str(external)]})
         before = path.read_bytes()
         with ledger.locked(), self.assertRaisesRegex(p.Stop, "already claimed"):
             ledger.init(self.spec, "new-session")
         self.assertEqual(path.read_bytes(), before)
         with self.assertRaisesRegex(p.Stop, "outside the candidate checkout"):
-            p.Ledger(self.repo / "runtime", config={"legacy_roots": []}).init(self.spec, "unsafe")
+            p.Ledger(self.repo / "runtime", config={"external_state_roots": []}).init(self.spec, "unsafe")
 
     def test_noise_sizing_and_two_different_repository_skill_layouts(self):
         # Installing outside a checkout must not bind testing discovery to the plugin's own layout.
@@ -222,7 +222,7 @@ class WorkbenchTests(fixtures.PipelineTests):
             self.assertEqual(json.loads(output.stdout)["repository"]["checkout"], str(repo))
 
 
-# unittest otherwise repeats all inherited legacy tests in this subclass.
+# unittest otherwise repeats all inherited ledger tests in this subclass.
 for _name in list(fixtures.PipelineTests.__dict__):
     if _name.startswith("test_"):
         setattr(WorkbenchTests, _name, None)
@@ -240,6 +240,16 @@ class DistributionTests(unittest.TestCase):
             (bad / "state.json").write_text("malformed")
             before = (bad / "state.json").read_bytes()
             self.assertTrue(maintenance.inventory(primary, [])[0]["protected"])
+            external = primary / "shared-state"
+            record = external / "runs/shared-run/state.json"
+            record.parent.mkdir(parents=True)
+            record.write_text(json.dumps({"schema": 1, "id": "shared-run", "phase": "paused"}))
+            external_before = record.read_bytes()
+            records = maintenance.inventory(primary, [external])
+            shared = next(item for item in records if item["implementation"] == "external")
+            self.assertEqual(shared["run"], "shared-run")
+            self.assertTrue(shared["protected"])
+            self.assertEqual(record.read_bytes(), external_before)
             self.assertEqual((bad / "state.json").read_bytes(), before)
 
     def test_installed_entrypoint_follows_public_version_and_rejects_disabled_plugins(self):
@@ -271,3 +281,5 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(config["models"]["testing"]["reasoning_effort"], "medium")
         self.assertIsNone(config["models"]["coordinator"]["model"])
         self.assertEqual(config["specialist_timeout_seconds"], 20)
+        # Installation must not silently opt into another ledger on this machine.
+        self.assertEqual(config["external_state_roots"], [])
