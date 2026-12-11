@@ -19,6 +19,8 @@ After the previous invocation completes and releases its checkout, initialize th
 
 For a different linked checkout, reuse requires an explicit repository-supported mount/configuration adjustment and verification of the actual source being served. Do not silently serve the previous checkout. Only an absent first environment, a demonstrated task-specific incompatibility or required clean-baseline comparison warrants another environment; record that reason and ownership. A lease conflict, missing history or unsupported handoff is a blocker to resolve, not a reason to create a duplicate stack. Never take an active, paused, blocked or approval-pending run's environment.
 
+Capture the runtime through `environments.py` and `record-runtime` after startup. Refresh the inventory after Testing to include later CLI/test services and unused project volumes. Carry it through same-chat handoffs; never carry a former owner’s runtime-completion attestation into a new invocation. Read [Recorded Docker runtimes](ledger.md#recorded-docker-runtimes) for the commands.
+
 ## Phase handoffs
 
 Generate limited role packets with `pipeline.py packet`; never forward `show` output to a role. Agents may read repository code, instructions and task requirements, but not other role chats, private narratives, test claims, reports or session history. Context separation and source permissions are procedural; the host filesystem is shared. Do not use shared agent-listing tools that include other roles’ completion text. The coordinator may provide only a capacity count and registered handle; direct spawn capacity failures can trigger fallback without exposing narratives. Disclose incidental exposure and reassess independence before accepting the result.

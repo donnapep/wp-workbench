@@ -907,6 +907,96 @@ class PipelineTests(unittest.TestCase):
         self.call("close", self.eid, "abandoned", "direct human abandonment", True)
         self.assertEqual(self.state["closed_from"], "abandoned")
 
+    def test_runtime_completion_survives_source_edits_but_not_environment_handoff(self):
+        # Source edits must not strand an idle completed runtime; its next owner must invalidate completion.
+        from test_environments import runtime_fixture
+        self.git(self.repo, "remote", "add", "origin", "https://github.com/example/repo.git")
+        self.call("add_resource", {"kind": "environment", "id": "fixture", "owned": True,
+                                   "mutable": True, "setup": "Task-owned fixture runtime"})
+        manifest, _ = runtime_fixture(self.root, self.repo)
+        self.call("record_runtime", "fixture", manifest, self.eid)
+        self.verified()
+        self.call("release_checkout", "session-one", self.eid, True, "Completed invocation; roles idle")
+        fact = {"url": "https://github.com/example/repo/pull/12", "state": "MERGED",
+                "mergedAt": "2026-11-01T12:00:00Z"}
+        completed = [{"html_url": fact["url"], "state": "closed", "merged_at": fact["mergedAt"]}]
+        original_run = p.subprocess.run
+        def run(args, **kwargs):
+            if args[0] == "gh":
+                return subprocess.CompletedProcess(args, 0, json.dumps(completed), "")
+            return original_run(args, **kwargs)
+        unrelated = self.repo / "unrelated-notes.txt"
+        unrelated.write_text("Preserve these local notes")
+        before = {k: copy.deepcopy(self.state[k]) for k in ("phase", "candidate", "roles", "approval")}
+        with patch.object(p.subprocess, "run", side_effect=run):
+            self.call("complete_runtime", "fixture", fact, self.eid, True)
+        self.assertEqual(before, {k: self.state[k] for k in before})
+        self.assertEqual(unrelated.read_text(), "Preserve these local notes")
+        self.assertEqual(self.state["resources"][0]["runtime"]["completion"]["candidate"], self.state["candidate"])
+        self.state["verification_epoch"] = 1
+        with self.assertRaisesRegex(p.Stop, "completed current owner"):
+            self.call("runtime_cleanup", "fixture", self.eid, True)
+        self.state["verification_epoch"] = 0
+        unrelated.unlink()
+        with self.ledger.locked():
+            target = self.ledger.init({**self.spec, "chat_id": "native-chat-a"}, "next-invocation")
+            report = self.ledger.add_evidence(target, self.report_file, "Observed same runtime")
+            self.ledger.reuse_environment(target, {
+                "from_run": self.state["id"], "kind": "environment", "id": "fixture",
+                "chat_id": "native-chat-a", "source_chat_id": "native-chat-a", "roles_idle": True,
+                "environment": {"checkout": target["checkout"], "evidence": "Same mounts verified"}}, report)
+        inherited = target["resources"][0]["runtime"]
+        self.assertEqual(inherited["owner_run"], target["id"])
+        self.assertNotIn("completion", inherited)
+        previous = self.ledger.load(self.state["id"])
+        self.assertEqual(previous["resources"][0]["status"], "transferred")
+        self.state = previous
+        with self.assertRaisesRegex(p.Stop, "Current active application"):
+            self.call("runtime_cleanup", "fixture", self.eid, True)
+
+    def test_runtime_completion_preserves_protected_phases_and_alias_borrowers(self):
+        # A new alias or protected phase must block cleanup even when the old owner completed.
+        from test_environments import runtime_fixture
+        self.git(self.repo, "remote", "add", "origin", "https://github.com/example/repo.git")
+        self.call("add_resource", {"kind": "environment", "id": "fixture", "owned": True,
+                                   "mutable": True, "setup": "Private runtime"})
+        manifest, _ = runtime_fixture(self.root, self.repo)
+        self.call("record_runtime", "fixture", manifest, self.eid)
+        self.verified()
+        for phase in ("development", "paused", "blocked", "proposed", "approved"):
+            self.state["phase"] = phase
+            with self.subTest(phase=phase), self.assertRaisesRegex(p.Stop, "Preserve active"):
+                self.call("complete_runtime", "fixture", {}, self.eid, True)
+        self.state["phase"] = "verified"
+        self.call("release_checkout", "session-one", self.eid, True, "Owner finished")
+        other_repo = self.new_repo("borrower")
+        spec = self.make_spec(other_repo)
+        spec["resources"] = [{"id": "docker://local/fixture", "kind": "wp-env", "owned": False,
+                              "mutable": False, "setup": "Unfinished borrower"}]
+        with self.ledger.locked():
+            self.ledger.init(spec, "borrower-session")
+        with self.assertRaisesRegex(p.Stop, "another owner or borrower"):
+            self.call("complete_runtime", "fixture", {}, self.eid, True)
+
+    def test_runtime_abandonment_preserves_newer_borrowers(self):
+        # Direct abandonment may retire its runtime before a candidate exists, but never a newer user's stack.
+        from test_environments import runtime_fixture
+        self.git(self.repo, "remote", "add", "origin", "https://github.com/example/repo.git")
+        self.call("add_resource", {"kind": "environment", "id": "fixture", "owned": True,
+                                   "mutable": True, "setup": "Task-owned runtime"})
+        manifest, _ = runtime_fixture(self.root, self.repo)
+        self.call("record_runtime", "fixture", manifest, self.eid)
+        self.abandon()
+        self.assertEqual(self.call("runtime_cleanup_guard", "fixture", self.eid), manifest)
+        self.assertEqual(self.state["phase"], "abandoned")
+        other = self.make_spec(self.new_repo("new-runtime-user"))
+        other["resources"] = [{"id": "docker-project:fixture", "kind": "wp-env", "owned": False,
+                               "mutable": False, "setup": "Unfinished borrowed runtime"}]
+        with self.ledger.locked():
+            self.ledger.init(other, "new-user-session")
+        with self.assertRaisesRegex(p.Stop, "another owner or borrower"):
+            self.call("runtime_cleanup_guard", "fixture", self.eid)
+
     def test_completed_environment_releases_owned_and_borrowed_assignments(self):
         self.verified()
         self.git(self.repo, "remote", "add", "origin", "https://github.com/example/repo.git")

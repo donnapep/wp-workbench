@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 from runtime import state_root, configuration, discover_repository, PLUGIN_ROOT
 import budget as rounds
 import reviews
+import environments
 
 ROOT = state_root()
 ROLES = {"development": ("gpt-6.2-sol", "high"),
@@ -960,6 +961,16 @@ class Ledger:
                              inheritance={"from_run": source["id"], "chat_id": chat, "report": report,
                                           "resource": copy.deepcopy(resource),
                                           "environment": copy.deepcopy(source.get("environment", {}))})
+            if inherited.get("runtime"):
+                old_manifest = inherited["runtime"]["manifest"]
+                observed_manifest = value.get("runtime_manifest")
+                if old_manifest["checkout"] != state["checkout"] or observed_manifest:
+                    require(observed_manifest, "Capture actual remounted runtime for the destination checkout")
+                    require(observed_manifest.get("chat_id") == chat, "Runtime handoff belongs to another chat")
+                    inherited["runtime"]["manifest"] = environments.refresh(
+                        old_manifest, copy.deepcopy(observed_manifest), checkout=state["checkout"])
+                inherited["runtime"]["owner_run"] = state["id"]
+                inherited["runtime"].pop("completion", None)
             state["resources"].append(inherited)
             state["environment"] = copy.deepcopy(environment)
             # Save the destination claim first: interruption leaves two protected claims, never none.
@@ -971,6 +982,108 @@ class Ledger:
                                   "environment": source.get("environment", {})})
         source["environment"] = {}
         self.save(source, "environment assignment handed off to a new run in the same chat; no teardown")
+
+    def runtime_resource(self, state, resource_id):
+        resource = next((r for r in state["resources"] if r["id"] == resource_id), None)
+        require(resource and resource["status"] == "active" and resource["kind"] != "worktree",
+                "Current active application environment assignment required")
+        return resource
+
+    def runtime_claims(self, state, resource):
+        self.environment_unshared(state, resource)
+        manifest = resource["runtime"]["manifest"]
+        aliases = {manifest["project"], manifest["home"], manifest["instance"], *manifest["runtime_directories"]}
+        aliases.update(manifest.get("registry", {}).values())
+        for root, other in self.claimed_runs():
+            if root == self.root and other["id"] == state["id"]:
+                continue
+            for item in other["resources"]:
+                if item["status"] != "active":
+                    continue
+                recorded = item.get("runtime", {}).get("manifest", {})
+                identifier = item["id"]
+                collision = (recorded.get("project") == manifest["project"] or
+                             any(identifier == a or identifier.endswith(":" + a) or
+                                 identifier.endswith("/" + a) for a in aliases))
+                require(not collision, "Runtime has another owner or borrower; follow the current handoff")
+            require(not (self.checkout_claimed(other) and other.get("checkout") == manifest["checkout"]),
+                    "A newer task claims the runtime's source checkout; preserve unfinished work")
+
+    def record_runtime(self, state, resource_id, manifest, report, refresh=False):
+        require(state["phase"] not in ("closed", "abandoned", "paused", "blocked"),
+                "Cannot record runtime ownership in a protected or terminal task")
+        self.evidence(state, report)
+        environments.validate(manifest)
+        resource = self.runtime_resource(state, resource_id)
+        require(manifest["checkout"] == state["checkout"] and
+                (not state.get("chat_id") or manifest["chat_id"] == state["chat_id"]),
+                "Runtime checkout and originating chat must match the run")
+        prior = resource.get("runtime")
+        if prior:
+            require(refresh and prior["owner_run"] == state["id"],
+                    "Explicit refresh by current owner required; preserve original instance")
+            manifest = environments.refresh(prior["manifest"], copy.deepcopy(manifest))
+        current = snapshot(state["checkout"])
+        require(current["common"] == state["common"], "Runtime source repository changed")
+        resource["runtime"] = {"manifest": copy.deepcopy(manifest), "owner_run": state["id"],
+                               "repository_url": git(state["repository"], "remote", "get-url", "origin"),
+                               "report": report, "recorded": now()}
+        if prior:
+            resource["runtime"]["history"] = [*prior.get("history", []), {k: v for k, v in prior.items() if k != "history"}]
+        self.runtime_claims(state, resource)
+        self.save(state, "exact runtime inventory recorded independently from source changes")
+
+    def complete_runtime(self, state, resource_id, fact, report, roles_idle):
+        require(state["phase"] in ("verified", "reviewed", "published"),
+                "Preserve active, paused, blocked and approval-pending work")
+        require(roles_idle is True and not self.checkout_claimed(state),
+                "Release the invocation checkout and confirm actual idle chat/roles and no newer runtime use")
+        resource = self.runtime_resource(state, resource_id)
+        require(resource.get("runtime") and resource["runtime"]["owner_run"] == state["id"],
+                "Record the current runtime owner before completion")
+        self.evidence(state, report)
+        self.runtime_claims(state, resource)
+        runtime = resource["runtime"]
+        self.completed_revision(state, fact, state["candidate"], runtime["repository_url"])
+        runtime["completion"] = {"candidate": state["candidate"],
+                                 "verification_epoch": state.get("verification_epoch", 0), "pr": copy.deepcopy(fact),
+                                 "report": report, "recorded": now()}
+        self.save(state, "completed runtime recorded; source files and task approvals unchanged")
+
+    def runtime_cleanup_guard(self, state, resource_id, report):
+        require(state["phase"] in ("verified", "reviewed", "published", "abandoned"),
+                "Preserve active, paused, blocked and approval-pending work")
+        resource = self.runtime_resource(state, resource_id)
+        runtime = resource.get("runtime", {})
+        require(resource["owned"] and runtime.get("owner_run") == state["id"],
+                "Only the completed current owner may clean up its recorded runtime")
+        self.evidence(state, report)
+        self.runtime_claims(state, resource)
+        if state["phase"] == "abandoned":
+            self.cleanup_check(state)
+        else:
+            completion = runtime.get("completion", {})
+            require(completion.get("candidate") and completion["candidate"] == state["candidate"] and
+                    completion.get("verification_epoch") == state.get("verification_epoch", 0),
+                    "Only the completed current owner may clean up its recorded runtime")
+            require(not self.checkout_claimed(state), "Invocation checkout is still active")
+            self.evidence(state, completion["report"])
+            self.completed_revision(state, completion["pr"], state["candidate"], runtime["repository_url"])
+        return runtime["manifest"]
+
+    def runtime_cleanup(self, state, resource_id, report, check_only=False, residuals=False):
+        manifest = self.runtime_cleanup_guard(state, resource_id, report)
+        resource = self.runtime_resource(state, resource_id)
+        pending = environments.remaining(manifest, environments.observe())
+        if check_only:
+            return pending
+        if residuals:
+            environments.remove_residuals(manifest)
+        else:
+            environments.verify_absent(manifest, environments.observe())
+        resource.update(status="retired", retirement_evidence=report, retired=now())
+        self.save(state, "all recorded runtime resources absent; source checkout preserved")
+        return {"retired": resource_id}
 
     def abandon(self, state, message, reference, explicit):
         require(state["phase"] in ("development", "review_pending", "review", "testing_pending", "testing",
@@ -1014,26 +1127,11 @@ class Ledger:
         state["cleanup_pr"].update(report=report, recorded=now())
         self.save(state, "completed PR reconciled for maintenance only; publication permissions unchanged")
 
-    def release_completed_environment(self, state, resource_id, fact, report, confirmed, check_only=False):
-        require(state["phase"] in ("verified", "published"),
-                "Preserve active, paused, blocked and approval-pending work")
-        require(confirmed is True, "Confirm idle task and no current borrowers; release only after actual teardown")
-        self.evidence(state, report)
-        resource = next((r for r in state["resources"]
-                         if r["id"] == resource_id and r["kind"] != "worktree"), None)
-        require(resource and resource["status"] == "active", "Active environment assignment required")
-        self.environment_unshared(state, resource)
-        revision = state.get("candidate", "")
+    def completed_revision(self, state, fact, revision, remote):
         require(isinstance(revision, str) and SHA.fullmatch(revision), "Recorded candidate revision required")
-        checkout = Path(state["checkout"])
-        if checkout.exists() and (not checkout.is_dir() or
-                                  any(p.is_file() or p.is_symlink() for p in checkout.rglob("*"))):
-            current = snapshot(state["checkout"])
-            require(current["common"] == state["common"] and not current["status"] and
-                    current["sha"] == revision, "Preserve changed checkout identity or newer local work")
         url = urlparse(fact.get("url", ""))
         match = re.fullmatch(r"/([^/]+/[^/]+)/pull/([1-9][0-9]*)", url.path)
-        remote = git(state["repository"], "remote", "get-url", "origin").rstrip("/")
+        remote = remote.rstrip("/")
         remote = re.sub(r"^git@([^:]+):", r"https://\1/", remote)
         if remote.endswith(".git"):
             remote = remote[:-4]
@@ -1055,6 +1153,25 @@ class Ledger:
                 matches[0].get("merged_at") == fact.get("mergedAt") and
                 bool(matches[0].get("merged_at")) == (fact["state"] == "MERGED"),
                 "Recorded revision is not associated with that live completed PR")
+
+    def release_completed_environment(self, state, resource_id, fact, report, confirmed, check_only=False):
+        require(state["phase"] in ("verified", "published"),
+                "Preserve active, paused, blocked and approval-pending work")
+        require(confirmed is True, "Confirm idle task and no current borrowers; release only after actual teardown")
+        self.evidence(state, report)
+        resource = next((r for r in state["resources"]
+                         if r["id"] == resource_id and r["kind"] != "worktree"), None)
+        require(resource and resource["status"] == "active", "Active environment assignment required")
+        self.environment_unshared(state, resource)
+        revision = state.get("candidate", "")
+        require(isinstance(revision, str) and SHA.fullmatch(revision), "Recorded candidate revision required")
+        checkout = Path(state["checkout"])
+        if checkout.exists() and (not checkout.is_dir() or
+                                  any(p.is_file() or p.is_symlink() for p in checkout.rglob("*"))):
+            current = snapshot(state["checkout"])
+            require(current["common"] == state["common"] and not current["status"] and
+                    current["sha"] == revision, "Preserve changed checkout identity or newer local work")
+        self.completed_revision(state, fact, revision, git(state["repository"], "remote", "get-url", "origin"))
         if check_only:
             return
         resource.update(status="retired", retirement_evidence=report, retired=now(),
@@ -1088,6 +1205,9 @@ class Ledger:
         self.evidence(state, report)
         resource = next((r for r in state["resources"] if (r["kind"], r["id"]) == (kind, resource_id)), None)
         require(resource and resource["owned"] and resource["status"] == "active", "Only an active owned resource may be retired")
+        if resource.get("runtime"):
+            self.runtime_cleanup(state, resource_id, report)
+            return
         require(not preserve_checkout or kind == "worktree", "Only a worktree can use --preserve-checkout")
         if kind == "worktree":
             require(preserve_checkout, "Use --preserve-checkout; native Codex owns worktree lifecycle")
@@ -1266,7 +1386,7 @@ def parser():
     root = argparse.ArgumentParser(description=__doc__)
     subs = root.add_subparsers(dest="command", required=True)
     commands = {}
-    for command in ("init", "runs", "prune", "show", "packet", "review-stage", "evidence", "candidate", "begin", "result", "repair", "propose", "approve", "gate", "published", "revise", "pause", "resume", "abandon", "cleanup-check", "record-completed-pr", "release-completed-environment", "release-checkout", "recover", "resource", "reuse-environment", "retire", "close"):
+    for command in ("init", "runs", "prune", "show", "packet", "review-stage", "evidence", "candidate", "begin", "result", "repair", "propose", "approve", "gate", "published", "revise", "pause", "resume", "abandon", "cleanup-check", "record-completed-pr", "release-completed-environment", "release-checkout", "recover", "resource", "reuse-environment", "record-runtime", "complete-runtime", "runtime-cleanup", "retire", "close"):
         sub = commands[command] = subs.add_parser(command)
         if command not in ("init", "runs", "prune"):
             sub.add_argument("--run", required=True)
@@ -1328,6 +1448,15 @@ def parser():
     commands["resource"].add_argument("--file", required=True)
     commands["reuse-environment"].add_argument("--file", required=True, help="Observed same-chat environment handoff JSON")
     commands["reuse-environment"].add_argument("--report", required=True)
+    for name in ("record-runtime", "complete-runtime", "runtime-cleanup"):
+        commands[name].add_argument("--id", required=True)
+        commands[name].add_argument("--report", required=True)
+    for name in ("record-runtime", "complete-runtime"):
+        commands[name].add_argument("--file", required=True)
+    commands["record-runtime"].add_argument("--refresh", action="store_true")
+    commands["complete-runtime"].add_argument("--confirm-idle-runtime", action="store_true")
+    commands["runtime-cleanup"].add_argument("--check-only", action="store_true")
+    commands["runtime-cleanup"].add_argument("--remove-residuals", action="store_true")
     commands["retire"].add_argument("--kind", required=True)
     commands["retire"].add_argument("--id", required=True)
     commands["retire"].add_argument("--preserve-checkout", action="store_true")
@@ -1415,6 +1544,14 @@ def main(argv=None):
                 elif command == "reuse-environment":
                     ledger.reuse_environment(state, read_json(args.file), args.report)
                     result = state
+                elif command == "record-runtime":
+                    ledger.record_runtime(state, args.id, read_json(args.file), args.report, args.refresh)
+                    result = {"resource": args.id, "runtime_recorded": True}
+                elif command == "complete-runtime":
+                    ledger.complete_runtime(state, args.id, read_json(args.file), args.report, args.confirm_idle_runtime)
+                    result = {"resource": args.id, "runtime_complete": True}
+                elif command == "runtime-cleanup":
+                    result = ledger.runtime_cleanup(state, args.id, args.report, args.check_only, args.remove_residuals)
                 elif command == "retire":
                     ledger.retire(state, args.kind, args.id, args.report, args.preserve_checkout)
                     result = state
@@ -1423,7 +1560,7 @@ def main(argv=None):
                     result = state
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
-    except (Stop, OSError, ValueError, KeyError, TypeError) as exc:
+    except (Stop, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         print(f"Stopped: {exc}", file=sys.stderr)
         return 2
 

@@ -26,6 +26,8 @@ def inventory(root=None, external_state_roots=None):
                                "phase": state["phase"], "checkout": state.get("checkout"),
                                "pr": state.get("existing_pr") or state.get("cleanup_pr"),
                                "resources": state.get("resources", []),
+                               "chat_id": state.get("chat_id"),
+                               "runtime_inventories": [r["runtime"] for r in state.get("resources", []) if r.get("runtime")],
                                "protected": state["phase"] not in ("closed", "abandoned", "verified", "published", "reviewed"),
                                "notice": "Inventory is not teardown authorization. Recheck completion, ownership and current use."})
             except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
