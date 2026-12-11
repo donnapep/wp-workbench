@@ -58,6 +58,22 @@ class RuntimeInventoryTests(unittest.TestCase):
         self.assertTrue(self.checkout.is_dir())
         self.assertTrue((self.root / "private-network.yml").is_file())
 
+    def test_packaged_plugin_keeps_source_identity_separate_from_its_served_artifact(self):
+        # A packaged-build test must record its real mount without pretending the Git checkout is served.
+        artifact = self.root / "packaged-plugin"
+        artifact.mkdir()
+        observed = copy.deepcopy(self.observed)
+        observed["containers"][0]["Mounts"][0]["Source"] = str(artifact)
+        with self.assertRaisesRegex(e.UnsafeRuntime, "Actual project mounts"):
+            e.capture(observed, "fixture", self.manifest["home"], str(self.checkout), "native-chat-a")
+        manifest = e.capture(observed, "fixture", self.manifest["home"], str(self.checkout),
+                             "native-chat-a", artifact=str(artifact))
+        self.assertEqual(manifest["checkout"], str(self.checkout))
+        self.assertEqual(manifest["source_artifact"], str(artifact))
+        self.assertIn(str(artifact), manifest["mounts"])
+        self.assertNotIn(str(self.checkout), manifest["mounts"])
+        self.assertEqual(e.remaining(manifest, observed)["containers"], [{"id": "a" * 64}])
+
     def test_cleanup_rejects_replaced_resources_and_external_users(self):
         # Neither a reused project name nor a stopped borrower grants deletion permission.
         cases = []

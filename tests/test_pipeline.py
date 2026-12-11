@@ -978,6 +978,98 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaisesRegex(p.Stop, "another owner or borrower"):
             self.call("complete_runtime", "fixture", {}, self.eid, True)
 
+    def test_reconciled_runtime_uses_published_revision_without_rewriting_verified_work(self):
+        # Rewriting/moving a published fix must not strand its runtime or relabel the old verification.
+        from test_environments import runtime_fixture
+        self.git(self.repo, "remote", "add", "origin", "https://github.com/example/repo.git")
+        self.call("add_resource", {"kind": "environment", "id": "fixture", "owned": True,
+                                   "mutable": True, "setup": "Owned fixture project"})
+        self.verified()
+        self.call("release_checkout", "session-one", self.eid, True, "Finished task")
+        candidate = self.state["candidate"]
+        self.git(self.repo, "commit", "--allow-empty", "-m", "Published replacement")
+        published = self.git(self.repo, "rev-parse", "HEAD")
+        manifest, _ = runtime_fixture(self.root, self.repo)
+        fact = {"url": "https://github.com/example/private-repo/pull/12", "state": "MERGED",
+                "headRefOid": published, "mergedAt": "2026-11-01T12:00:00Z"}
+        proof = {"run": self.state["id"], "candidate": candidate, "checkout": str(self.repo),
+                 "resource": "fixture", "project": "fixture", "chat_id": "native-chat-a",
+                 "task_turn": "completed-task-turn", "publication_turn": "completed-publication-turn",
+                 "repository_url": "https://github.com/example/private-repo.git",
+                 "original_repository_url": "https://github.com/example/repo.git",
+                 "repository_migration": "Native publication moved the same fix into its private repository",
+                 "task_completed": True, "no_unpublished_followup": True,
+                 "revision": published, "pr_url": fact["url"]}
+        proof_file = self.root / "native-publication.json"
+        proof_file.write_text(json.dumps(proof))
+        proof_id = self.call("add_evidence", proof_file, "Copied native task/publication evidence")
+        bundle = {"manifest": manifest, "pr": fact, "publication_evidence": proof_id}
+        completed = [{"html_url": fact["url"], "state": "closed", "merged_at": fact["mergedAt"]}]
+        original_run = p.subprocess.run
+        queries = []
+        def run(args, **kwargs):
+            if args[0] == "gh":
+                queries.append(args[-1])
+                return subprocess.CompletedProcess(args, 0, json.dumps(completed), "")
+            return original_run(args, **kwargs)
+        before = {k: copy.deepcopy(self.state[k]) for k in ("phase", "candidate", "common", "roles", "approval")}
+        with patch.object(p.subprocess, "run", side_effect=run):
+            self.call("reconcile_runtime", "fixture", bundle, self.eid, True)
+            self.call("runtime_cleanup_guard", "fixture", self.eid)
+        self.assertEqual(queries, [f"repos/example/private-repo/commits/{published}/pulls"] * 2)
+        self.assertEqual(before, {k: self.state[k] for k in before})
+        self.assertEqual(self.state["resources"][0]["runtime"]["completion"]["published_revision"], published)
+        self.assertTrue(self.repo.is_dir())
+        # A copied proof for a different run cannot grant cleanup rights.
+        self.state["resources"][0].pop("runtime")
+        proof["run"] = "another-run"
+        proof_file.write_text(json.dumps(proof))
+        bundle["publication_evidence"] = self.call("add_evidence", proof_file, "Mismatched proof")
+        with self.assertRaisesRegex(p.Stop, "publication evidence does not bind"):
+            self.call("reconcile_runtime", "fixture", bundle, self.eid, True)
+        self.assertNotIn("runtime", self.state["resources"][0])
+        proof["run"] = self.state["id"]
+        proof["no_unpublished_followup"] = False
+        proof_file.write_text(json.dumps(proof))
+        bundle["publication_evidence"] = self.call("add_evidence", proof_file, "Unpublished split fix")
+        with patch.object(p.subprocess, "run", side_effect=run), self.assertRaisesRegex(p.Stop, "Unpublished split fixes"):
+            self.call("reconcile_runtime", "fixture", bundle, self.eid, True)
+        proof["no_unpublished_followup"] = True
+        proof_file.write_text(json.dumps(proof))
+        bundle["publication_evidence"] = self.call("add_evidence", proof_file, "Restored native proof")
+        # A lost Git database must not require recreating source just to end an attested completed borrow.
+        self.state["resources"][0]["owned"] = False
+        proof["source_unavailable"] = "Original Git database was removed; copied native publication retained"
+        proof_file.write_text(json.dumps(proof))
+        bundle["publication_evidence"] = self.call("add_evidence", proof_file, "Original repository evidence")
+        git_dir = self.repo / ".git"
+        git_dir.rename(self.root / "saved-git")
+        with patch.object(p.subprocess, "run", side_effect=run):
+            self.call("reconcile_runtime", "fixture", bundle, self.eid, True, True)
+        self.assertEqual(self.state["resources"][0]["status"], "retired")
+        self.assertFalse(self.state["resources"][0]["owned"])
+        self.assertTrue(Path(manifest["runtime_directories"][0]).is_dir())
+        self.assertEqual((self.repo / "source.txt").read_text(), "original\n")
+
+    def test_runtime_reconciliation_cannot_override_unfinished_or_transferred_claims(self):
+        # Reconciliation must keep the same phase, active-checkout and borrower protections as cleanup.
+        from test_environments import runtime_fixture
+        self.call("add_resource", {"kind": "environment", "id": "fixture", "owned": True,
+                                   "mutable": True, "setup": "Owned fixture project"})
+        manifest, _ = runtime_fixture(self.root, self.repo)
+        bundle = {"manifest": manifest}
+        for phase in ("development", "paused", "blocked", "proposed", "approved"):
+            self.state["phase"] = phase
+            with self.subTest(phase=phase), self.assertRaisesRegex(p.Stop, "Preserve active"):
+                self.call("reconcile_runtime", "fixture", bundle, self.eid, True)
+        self.state["phase"] = "verified"
+        with self.assertRaisesRegex(p.Stop, "Release the invocation checkout"):
+            self.call("reconcile_runtime", "fixture", bundle, self.eid, True)
+        self.call("release_checkout", "session-one", self.eid, True, "Finished task")
+        self.state["resources"][0]["status"] = "transferred"
+        with self.assertRaisesRegex(p.Stop, "Current active application"):
+            self.call("reconcile_runtime", "fixture", bundle, self.eid, True)
+
     def test_runtime_abandonment_preserves_newer_borrowers(self):
         # Direct abandonment may retire its runtime before a candidate exists, but never a newer user's stack.
         from test_environments import runtime_fixture

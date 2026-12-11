@@ -51,7 +51,7 @@ def identity(item, kind):
     return {"name": item["Name"], "created": item["CreatedAt"], "driver": item["Driver"]}
 
 
-def capture(observed, project, home, checkout, chat_id):
+def capture(observed, project, home, checkout, chat_id, artifact=None):
     home, checkout = canonical(home), canonical(checkout)
     require(chat_id and project and project not in ("bridge", "host", "none"), "Exact project and originating chat required")
     require(Path(home).is_dir() and not Path(checkout).is_relative_to(home),
@@ -64,12 +64,18 @@ def capture(observed, project, home, checkout, chat_id):
     files = sorted({canonical(f) for c in selected for f in c["Labels"]["com.docker.compose.project.config_files"].split(",")})
     require(all(Path(f).is_file() for f in files), "Saved Compose configuration files must exist")
     mounts = sorted({canonical(m["Source"]) for c in selected for m in c["Mounts"] if m["Type"] == "bind"})
-    require(checkout in mounts, "Actual project mounts must include the recorded checkout")
+    if artifact:
+        artifact = canonical(artifact)
+        require(Path(artifact).is_dir() and not Path(artifact).is_relative_to(home) and artifact in mounts,
+                "Packaged artifact must be the actual preserved mount outside the private runtime home")
+    require(checkout in mounts or artifact in mounts, "Actual project mounts must include the recorded checkout or explicit artifact")
     manifest = {"schema": 1, "project": project, "home": home, "checkout": checkout,
                 "chat_id": chat_id, "context": observed["context"], "daemon": observed["daemon"],
                 "runtime_directories": directories, "compose_files": files,
                 "compose_checksums": {f: hashlib.sha256(Path(f).read_bytes()).hexdigest() for f in files},
                 "mounts": mounts}
+    if artifact:
+        manifest["source_artifact"] = artifact
     for kind in ("containers", "volumes", "networks"):
         manifest[kind] = [identity(x, kind) for x in observed[kind] if project_of(x) == project]
     manifest["registry"] = {}
@@ -183,5 +189,6 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--confirm-owned-runtime", action="store_true", required=True,
                         help="Confirm a private task-owned environment, never a primary/shared stack")
+    parser.add_argument("--artifact", help="Actual exported package mount; retain build provenance in ledger evidence")
     args = parser.parse_args()
-    print(json.dumps(capture(observe(), args.project, args.home, args.checkout, args.chat), indent=2))
+    print(json.dumps(capture(observe(), args.project, args.home, args.checkout, args.chat, args.artifact), indent=2))

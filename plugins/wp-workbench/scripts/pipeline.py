@@ -1050,6 +1050,71 @@ class Ledger:
                                  "report": report, "recorded": now()}
         self.save(state, "completed runtime recorded; source files and task approvals unchanged")
 
+    def reconcile_runtime(self, state, resource_id, bundle, report, confirmed, release_borrow=False):
+        """Bind a legacy runtime to its actual publication, without relabelling old verification."""
+        require(state["phase"] in ("verified", "reviewed", "published"),
+                "Preserve active, paused, blocked and approval-pending work")
+        require(confirmed is True and not self.checkout_claimed(state),
+                "Release the invocation checkout and confirm idle roles/chat and no unfinished runtime use")
+        resource = self.runtime_resource(state, resource_id)
+        require(resource["owned"] != release_borrow and not resource.get("runtime"),
+                "Require matching owned/borrowed legacy assignment; preserve existing runtime history")
+        self.evidence(state, report)
+        manifest, fact = bundle["manifest"], bundle["pr"]
+        environments.validate(manifest)
+        proof_id = bundle["publication_evidence"]
+        proof = json.loads(self.evidence(state, proof_id))
+        require(all(proof.get(k) == v for k, v in {
+            "run": state["id"], "candidate": state["candidate"], "checkout": state["checkout"],
+            "resource": resource_id, "project": manifest["project"], "chat_id": manifest["chat_id"],
+            "pr_url": fact.get("url")}.items()) and
+                (manifest["checkout"] == state["checkout"] or
+                 release_borrow and proof.get("runtime_checkout") == manifest["checkout"]) and
+                (not state.get("chat_id") or state["chat_id"] == proof["chat_id"]),
+                "Copied native publication evidence does not bind this run, runtime, checkout and chat")
+        require(proof.get("task_turn") and proof.get("publication_turn") and proof.get("repository_url") and
+                SHA.fullmatch(proof.get("revision", "")),
+                "Require actual native task/publication turns, repository and published revision")
+        require(proof.get("task_completed") is True and proof.get("no_unpublished_followup") is True,
+                "Unpublished split fixes or pending implementation/testing still protect this runtime")
+        # An ID or task title alone cannot connect a freshly observed stack to a legacy assignment.
+        aliases = {manifest["project"], manifest["home"], *manifest.get("registry", {}).values()}
+        require(any(resource_id == a or resource_id.endswith(":" + a) or resource_id.endswith("/" + a)
+                    or a in json.dumps(resource.get("setup", "")) for a in aliases),
+                "Original resource assignment does not identify this runtime instance")
+        try:
+            original_remote = git(state["repository"], "remote", "get-url", "origin")
+        except Stop:
+            require(proof.get("source_unavailable") and proof.get("original_repository_url"),
+                    "Missing Git metadata requires copied original repository and source-loss evidence")
+            original_remote = proof["original_repository_url"]
+        def remote_url(value):
+            return re.sub(r"^git@([^:]+):", r"https://\1/", value).rstrip("/").removesuffix(".git")
+        if remote_url(original_remote) != remote_url(proof["repository_url"]):
+            require(proof.get("repository_migration") and
+                    remote_url(proof.get("original_repository_url", "")) == remote_url(original_remote),
+                    "Cross-repository publication requires copied explicit migration evidence")
+        self.completed_revision(state, fact, proof["revision"], proof["repository_url"])
+        if release_borrow:
+            # Ending this borrow grants no teardown permission and cannot change another owner's lease.
+            resource.update(status="retired", retirement_evidence=report, retired=now(),
+                            completion_pr=fact["url"], completion_revision=proof["revision"],
+                            publication_evidence=proof_id)
+            self.save(state, "completed legacy borrow released; environment owner and runtime unchanged")
+            return
+        runtime = {"manifest": copy.deepcopy(manifest), "owner_run": state["id"],
+                   "repository_url": proof["repository_url"], "report": report, "recorded": now(),
+                   "reconciliation": {"publication_evidence": proof_id, "original_common": state["common"]},
+                   "completion": {"candidate": state["candidate"],
+                                  "verification_epoch": state.get("verification_epoch", 0),
+                                  "published_revision": proof["revision"], "pr": copy.deepcopy(fact),
+                                  "report": report, "recorded": now()}}
+        checked = copy.deepcopy(state)
+        self.runtime_resource(checked, resource_id)["runtime"] = runtime
+        self.runtime_claims(checked, self.runtime_resource(checked, resource_id))
+        resource["runtime"] = runtime
+        self.save(state, "legacy runtime publication reconciled; original candidate and source history preserved")
+
     def runtime_cleanup_guard(self, state, resource_id, report):
         require(state["phase"] in ("verified", "reviewed", "published", "abandoned"),
                 "Preserve active, paused, blocked and approval-pending work")
@@ -1068,7 +1133,14 @@ class Ledger:
                     "Only the completed current owner may clean up its recorded runtime")
             require(not self.checkout_claimed(state), "Invocation checkout is still active")
             self.evidence(state, completion["report"])
-            self.completed_revision(state, completion["pr"], state["candidate"], runtime["repository_url"])
+            revision = state["candidate"]
+            if runtime.get("reconciliation"):
+                proof = json.loads(self.evidence(state, runtime["reconciliation"]["publication_evidence"]))
+                require(proof["candidate"] == state["candidate"] and
+                        proof["revision"] == completion.get("published_revision"),
+                        "Reconciled publication changed; preserve unfinished work")
+                revision = proof["revision"]
+            self.completed_revision(state, completion["pr"], revision, runtime["repository_url"])
         return runtime["manifest"]
 
     def runtime_cleanup(self, state, resource_id, report, check_only=False, residuals=False):
@@ -1386,7 +1458,7 @@ def parser():
     root = argparse.ArgumentParser(description=__doc__)
     subs = root.add_subparsers(dest="command", required=True)
     commands = {}
-    for command in ("init", "runs", "prune", "show", "packet", "review-stage", "evidence", "candidate", "begin", "result", "repair", "propose", "approve", "gate", "published", "revise", "pause", "resume", "abandon", "cleanup-check", "record-completed-pr", "release-completed-environment", "release-checkout", "recover", "resource", "reuse-environment", "record-runtime", "complete-runtime", "runtime-cleanup", "retire", "close"):
+    for command in ("init", "runs", "prune", "show", "packet", "review-stage", "evidence", "candidate", "begin", "result", "repair", "propose", "approve", "gate", "published", "revise", "pause", "resume", "abandon", "cleanup-check", "record-completed-pr", "release-completed-environment", "release-checkout", "recover", "resource", "reuse-environment", "record-runtime", "complete-runtime", "reconcile-runtime", "release-completed-borrow", "runtime-cleanup", "retire", "close"):
         sub = commands[command] = subs.add_parser(command)
         if command not in ("init", "runs", "prune"):
             sub.add_argument("--run", required=True)
@@ -1448,13 +1520,15 @@ def parser():
     commands["resource"].add_argument("--file", required=True)
     commands["reuse-environment"].add_argument("--file", required=True, help="Observed same-chat environment handoff JSON")
     commands["reuse-environment"].add_argument("--report", required=True)
-    for name in ("record-runtime", "complete-runtime", "runtime-cleanup"):
+    for name in ("record-runtime", "complete-runtime", "reconcile-runtime", "release-completed-borrow", "runtime-cleanup"):
         commands[name].add_argument("--id", required=True)
         commands[name].add_argument("--report", required=True)
-    for name in ("record-runtime", "complete-runtime"):
+    for name in ("record-runtime", "complete-runtime", "reconcile-runtime", "release-completed-borrow"):
         commands[name].add_argument("--file", required=True)
     commands["record-runtime"].add_argument("--refresh", action="store_true")
     commands["complete-runtime"].add_argument("--confirm-idle-runtime", action="store_true")
+    commands["reconcile-runtime"].add_argument("--confirm-completed-runtime", action="store_true")
+    commands["release-completed-borrow"].add_argument("--confirm-completed-runtime", action="store_true")
     commands["runtime-cleanup"].add_argument("--check-only", action="store_true")
     commands["runtime-cleanup"].add_argument("--remove-residuals", action="store_true")
     commands["retire"].add_argument("--kind", required=True)
@@ -1550,6 +1624,11 @@ def main(argv=None):
                 elif command == "complete-runtime":
                     ledger.complete_runtime(state, args.id, read_json(args.file), args.report, args.confirm_idle_runtime)
                     result = {"resource": args.id, "runtime_complete": True}
+                elif command in ("reconcile-runtime", "release-completed-borrow"):
+                    ledger.reconcile_runtime(state, args.id, read_json(args.file), args.report,
+                                             args.confirm_completed_runtime, command == "release-completed-borrow")
+                    result = {"resource": args.id, "runtime_reconciled": True,
+                              "borrow_released": command == "release-completed-borrow"}
                 elif command == "runtime-cleanup":
                     result = ledger.runtime_cleanup(state, args.id, args.report, args.check_only, args.remove_residuals)
                 elif command == "retire":
