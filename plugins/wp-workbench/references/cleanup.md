@@ -1,5 +1,7 @@
 # Independent maintenance and retention
 
+Start with the read-only `maintenance.py cleanup-plan` described in [Reliable Docker lifecycle](runtime-lifecycle.md). After fresh eligibility checks, use `runtime-cleanup --reserve` before repository-owned teardown, then verify full absence with `runtime-cleanup`. Preserve a failed reservation for explicit retry. The plan is not deletion authority, and a transferred assignment is not a deleted runtime.
+
 Weekly cleanup is independent from either entrypoint. Inventory WP Workbench and any configured external state roots. External records remain read-only and require their owning maintenance tools. Do not change candidates or approvals, resume/rebind roles, edit state JSON directly, or infer completion from age.
 
 Discover actual repository-owned environments and existing registries as well as ledger resource records. Neither registration list is a complete inventory. Inventory exact Docker Compose projects, labels, mounts, container/volume IDs and current users when relevant. Resolve actual owning chats using native list/read tools and task/checkout/PR evidence; a coordinator label is not necessarily a chat ID. Require completed turns and no ongoing/newer work; an unloaded chat alone is insufficient. Check aliases and all borrowers across configured ledgers and repository registries.

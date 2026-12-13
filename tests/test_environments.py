@@ -1,10 +1,14 @@
 """Runtime inventory regressions using Docker-shaped input records, without Docker mutations."""
 import copy
+import datetime
+import json
+import os
 from pathlib import Path
 import shutil
 import sys
 import tempfile
 import unittest
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'plugins/wp-workbench/scripts'))
 import environments as e
@@ -122,3 +126,126 @@ class RuntimeInventoryTests(unittest.TestCase):
         self.assertEqual(transferred['checkout'], str(destination))
         self.assertEqual(transferred['volumes'], self.manifest['volumes'])
         self.assertTrue(self.checkout.is_dir())
+
+    def test_explicit_generation_reconciliation_allows_restart_but_preserves_volume_identity(self):
+        # Restarting a private project changes transient IDs, not ownership or persistent data.
+        restarted = copy.deepcopy(self.observed)
+        restarted['containers'][0]['Id'] = 'd' * 64
+        restarted['networks'][0]['Id'] = 'e' * 64
+        restarted['containers'][0]['Networks']['fixture_default']['NetworkID'] = 'e' * 64
+        captured = e.capture(restarted, 'fixture', self.manifest['home'], str(self.checkout), 'native-chat-a')
+        with self.assertRaisesRegex(e.UnsafeRuntime, 'resource was replaced'):
+            e.refresh(self.manifest, copy.deepcopy(captured))
+        reconciled = e.reconcile_generation(self.manifest, captured, restarted)
+        self.assertEqual(reconciled['networks'], [{'id': 'e' * 64, 'name': 'fixture_default'}])
+        self.assertEqual(reconciled['volumes'], self.manifest['volumes'])
+        self.assertEqual(e.remaining(reconciled, restarted)['containers'], [{'id': 'd' * 64}])
+        replaced = copy.deepcopy(restarted)
+        replaced['volumes'][0]['CreatedAt'] = '2026-12-02T12:00:00Z'
+        changed = e.capture(replaced, 'fixture', self.manifest['home'], str(self.checkout), 'native-chat-a')
+        with self.assertRaisesRegex(e.UnsafeRuntime, 'Persistent volume identity changed'):
+            e.reconcile_generation(self.manifest, changed, replaced)
+        borrower = copy.deepcopy(restarted)
+        borrower['containers'].append({'Id': 'f' * 64, 'Labels': {},
+                                      'Mounts': [{'Type': 'volume', 'Name': 'fixture_mysql'}], 'Networks': {}})
+        with self.assertRaisesRegex(e.UnsafeRuntime, 'Another container uses a recorded volume'):
+            e.reconcile_generation(self.manifest, captured, borrower)
+
+    def test_failed_startup_capture_requires_prospective_intent_and_preserves_partial_resources(self):
+        # A failed first startup may leave only storage; a legacy inventory must not masquerade as planned work.
+        empty = {**self.observed, 'containers': [], 'volumes': [], 'networks': []}
+        intent = e.provisioning_intent(empty, 'fixture', self.manifest['home'], str(self.checkout),
+                                       'native-chat-a', self.manifest['runtime_directories'])
+        partial = copy.deepcopy(self.observed)
+        partial['containers'] = []
+        created = (datetime.datetime.fromisoformat(intent['created_at']) + datetime.timedelta(seconds=1)).isoformat()
+        for volume in partial['volumes']:
+            volume['CreatedAt'] = created
+        partial['networks'][0]['Created'] = created
+        with self.assertRaisesRegex(e.UnsafeRuntime, 'while its project containers exist'):
+            e.capture(partial, 'fixture', self.manifest['home'], str(self.checkout), 'native-chat-a')
+        manifest = e.capture(partial, 'fixture', self.manifest['home'], str(self.checkout),
+                             'native-chat-a', intent=intent)
+        self.assertTrue(manifest['partial_startup'])
+        self.assertEqual(manifest['provisioning_intent'], intent['instance'])
+        self.assertEqual(e.remaining(manifest, partial)['volumes'], manifest['volumes'])
+        with self.assertRaisesRegex(e.UnsafeRuntime, 'Project already exists'):
+            e.provisioning_intent(partial, 'fixture', self.manifest['home'], str(self.checkout),
+                                  'native-chat-a', self.manifest['runtime_directories'])
+        partial['volumes'][0]['CreatedAt'] = '2000-01-01T00:00:00Z'
+        with self.assertRaisesRegex(e.UnsafeRuntime, 'predating its recorded intent'):
+            e.capture(partial, 'fixture', self.manifest['home'], str(self.checkout),
+                      'native-chat-a', intent=intent)
+
+    def test_runtime_commands_fail_with_bounded_preserving_errors(self):
+        # A hung Docker subprocess must not keep the workflow lock indefinitely.
+        with self.assertRaisesRegex(e.UnsafeRuntime, 'timed out'):
+            e.command(sys.executable, '-c', 'import time; time.sleep(10)', timeout=0.05)
+        with self.assertRaisesRegex(e.UnsafeRuntime, 'preserve resources and retry'):
+            e.command(sys.executable, '-c', 'raise SystemExit(1)')
+
+
+@unittest.skipUnless(os.environ.get('WP_WORKBENCH_DOCKER_TEST') == '1', 'Opt-in disposable Docker lifecycle test')
+class LiveRuntimeLifecycleTests(unittest.TestCase):
+    def test_partial_startup_restart_reconciliation_and_complete_teardown(self):
+        # Only this UUID-labelled project is mutable; unrelated Docker resources are observed, never selected.
+        context = os.environ.get('WP_WORKBENCH_TEST_DOCKER_CONTEXT') or e.command('docker', 'context', 'show')
+        image = os.environ.get('WP_WORKBENCH_TEST_IMAGE', 'busybox:1.36')
+        declared_volumes = json.loads(e.command('docker', 'image', 'inspect', image,
+                                                '--format', '{{json .Config.Volumes}}', context=context)) or {}
+        token = uuid.uuid4().hex
+        project = 'wp-workbench-test-' + token
+        volume = project + '_data'
+        with tempfile.TemporaryDirectory(prefix='workbench-docker-lifecycle-') as directory:
+            root = Path(directory).resolve()
+            checkout, home = root / 'source', root / 'private'
+            runtime = home / 'runtime'
+            checkout.mkdir()
+            runtime.mkdir(parents=True)
+            config = runtime / 'compose.yml'
+            bind_mounts = [str(checkout) + ':/workspace:ro', 'data:/data']
+            # WordPress images declare persistent paths: bind them explicitly instead of leaking anonymous volumes.
+            bind_mounts.extend(str(checkout) + ':' + target + ':ro' for target in declared_volumes
+                               if target not in ('/workspace', '/data'))
+            config.write_text('services:\n  app:\n    image: ' + json.dumps(image) + '\n'
+                              '    entrypoint: ["sh", "-c"]\n    command: ["sleep 300"]\n'
+                              '    healthcheck:\n      disable: true\n    volumes:\n' +
+                              ''.join('      - ' + json.dumps(mount) + '\n' for mount in bind_mounts) +
+                              'volumes:\n  data:\n    name: ' + volume + '\n')
+            compose = ('docker', 'compose', '--project-name', project, '--file', str(config))
+            initial = e.observe(context=context)
+            intent = e.provisioning_intent(initial, project, str(home), str(checkout), 'disposable-test-chat',
+                                           [str(runtime)], [str(config)])
+            try:
+                # A repository setup can fail after creating storage but before creating any container.
+                e.command('docker', 'volume', 'create', '--label', 'com.docker.compose.project=' + project,
+                          '--label', 'com.docker.compose.volume=data', '--label', 'wp-workbench.test-token=' + token,
+                          volume, context=context)
+                partial = e.capture(e.observe(context=context), project, str(home), str(checkout),
+                                    'disposable-test-chat', intent=intent)
+                self.assertTrue(partial['partial_startup'])
+                self.assertEqual([v['name'] for v in partial['volumes']], [volume])
+                e.command(*compose, 'up', '-d', '--pull', 'never', context=context)
+                observed = e.observe(context=context)
+                first = e.capture(observed, project, str(home), str(checkout), 'disposable-test-chat')
+                first = e.reconcile_generation(partial, first, observed)
+                e.command(*compose, 'down', context=context)
+                e.command(*compose, 'up', '-d', '--pull', 'never', context=context)
+                observed = e.observe(context=context)
+                restarted = e.capture(observed, project, str(home), str(checkout), 'disposable-test-chat')
+                self.assertNotEqual(restarted['networks'], first['networks'])
+                reconciled = e.reconcile_generation(first, restarted, observed)
+                self.assertEqual(reconciled['volumes'], first['volumes'])
+                e.command(*compose, 'down', '--volumes', '--remove-orphans', context=context)
+                shutil.rmtree(runtime)
+                e.verify_absent(reconciled, e.observe(context=context))
+                self.assertTrue(checkout.is_dir())
+            finally:
+                if config.exists():
+                    e.command(*compose, 'down', '--volumes', '--remove-orphans', context=context)
+                observed = e.observe(context=context)
+                owned = [v for v in observed['volumes'] if v.get('Name') == volume and
+                         e.project_of(v) == project and (v.get('Labels') or {}).get('wp-workbench.test-token') == token]
+                if owned:
+                    self.assertFalse(any(m.get('Name') == volume for c in observed['containers'] for m in c['Mounts']))
+                    e.command('docker', 'volume', 'rm', volume, context=context)

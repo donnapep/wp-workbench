@@ -186,7 +186,8 @@ class WorkbenchTests(fixtures.PipelineTests):
 
     def prepare_environment_reuse(self, owned=True):
         self.call("add_resource", {"id": "chat-compose", "kind": "environment", "owned": owned,
-                                   "mutable": True, "setup": "Existing Compose project and retained database"})
+                                   "mutable": True, "setup": "Existing Compose project and retained database",
+                                   "runtime_exemption": {"kind": "external", "reason": "Lease-only fixture without a Docker runtime"}})
         self.verified()
         self.call("release_checkout", "coordinator", self.eid, True, "Completed run; all roles idle")
         spec = {**self.spec, "chat_id": "native-chat-a"}

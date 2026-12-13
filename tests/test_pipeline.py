@@ -916,6 +916,7 @@ class PipelineTests(unittest.TestCase):
         manifest, _ = runtime_fixture(self.root, self.repo)
         self.call("record_runtime", "fixture", manifest, self.eid)
         self.verified()
+        self.call("record_runtime", "fixture", manifest, self.eid, refresh=True)
         self.call("release_checkout", "session-one", self.eid, True, "Completed invocation; roles idle")
         fact = {"url": "https://github.com/example/repo/pull/12", "state": "MERGED",
                 "mergedAt": "2026-11-01T12:00:00Z"}
@@ -968,6 +969,7 @@ class PipelineTests(unittest.TestCase):
             with self.subTest(phase=phase), self.assertRaisesRegex(p.Stop, "Preserve active"):
                 self.call("complete_runtime", "fixture", {}, self.eid, True)
         self.state["phase"] = "verified"
+        self.call("record_runtime", "fixture", manifest, self.eid, refresh=True)
         self.call("release_checkout", "session-one", self.eid, True, "Owner finished")
         other_repo = self.new_repo("borrower")
         spec = self.make_spec(other_repo)
@@ -980,6 +982,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_reconciled_runtime_uses_published_revision_without_rewriting_verified_work(self):
         # Rewriting/moving a published fix must not strand its runtime or relabel the old verification.
+        self.state.pop("runtime_protocol")  # Imported records predate prospective Docker inventory coverage.
         from test_environments import runtime_fixture
         self.git(self.repo, "remote", "add", "origin", "https://github.com/example/repo.git")
         self.call("add_resource", {"kind": "environment", "id": "fixture", "owned": True,
@@ -1053,6 +1056,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_runtime_reconciliation_cannot_override_unfinished_or_transferred_claims(self):
         # Reconciliation must keep the same phase, active-checkout and borrower protections as cleanup.
+        self.state.pop("runtime_protocol")  # Reconciliation starts from a historical run without an inventory.
         from test_environments import runtime_fixture
         self.call("add_resource", {"kind": "environment", "id": "fixture", "owned": True,
                                    "mutable": True, "setup": "Owned fixture project"})

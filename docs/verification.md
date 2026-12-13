@@ -1,5 +1,9 @@
 # Verification
 
+## Runtime reliability checks — December 13, 2026
+
+All 108 Workbench tests passed, including two opt-in live Docker lifecycle tests. Disposable UUID projects exercised partial startup, failed/empty provisioning, retry, safe transient recreation with unchanged persistent storage, cleanup reservation and full Docker/private-directory absence. Pre-existing containers, volumes and networks remained present; no test-project resources remained. Package and skill validation passed. These checks do not establish live WordPress database migration, browser acceptance, every repository teardown fallback or the full CI platform matrix.
+
 Deterministic tests use temporary real Git repositories and private external ledgers. They exercise candidate order/identity, source-write detection, shared round accounting, specialist stage schemas/timing/coverage, approval, pauses, recovery, ownership and retention. They do not prove native context isolation, model selection, browser behavior, production teardown or app restart recovery. Maintenance tests use narrow GitHub response doubles; other workflow tests use real files and data packets without mocks.
 
 `check_package.py` checks skill metadata, explicit-only policies, manifest/catalog references, local Markdown links, licensing and publication hygiene. This structural check is not a full host schema validator. The actual Codex CLI marketplace/install commands provide host loading evidence; record those results separately.

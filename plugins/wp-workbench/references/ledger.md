@@ -1,5 +1,7 @@
 # Ledger operations
 
+For new Docker provisioning, inventory refresh, restart reconciliation and reserved cleanup, use [Reliable Docker lifecycle](runtime-lifecycle.md). These operations supplement the historical maintenance paths below; they preserve active/paused/blocked work and the exact-candidate and approval rules.
+
 Python 3.9+, Git and POSIX flock (macOS/Linux); standard library only. This is a procedural ledger, not an agent launcher, sandbox or authorization service. Same-user direct edits, Git/gh bypasses, ignored data and transient source writes remain outside its guarantees. Native tool observations and human authorization must be recorded accurately.
 
 Resolve the installed plugin root from the active skill, then run `python3 -B PLUGIN_ROOT/scripts/runtime.py --repository ABSOLUTE_CHECKOUT`. Do not assume the current directory or an exported root. Run ledger commands using `python3 -B PLUGIN_ROOT/scripts/pipeline.py`. `--state-root DIRECTORY` is an optional global argument before the subcommand; normally configuration uses the default external root. State is `WP_WORKBENCH_STATE`, else `${XDG_STATE_HOME:-~/.local/state}/wp-workbench`. Machine config is `WP_WORKBENCH_CONFIG`, else `${XDG_CONFIG_HOME:-~/.config}/wp-workbench/config.json`. Defaults and task overrides are documented in the repository's docs/configuration.md.

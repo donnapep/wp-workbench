@@ -9,6 +9,8 @@ Repository conventions own names, documentation, supported versions, test comman
 
 New work-on runs in the same chat reuse its existing compatible Docker environment and data. The ledger hands off the environment assignment between completed and fresh runs; starting the skill again does not require another stack.
 
+[Docker lifecycle operations](plugins/wp-workbench/references/runtime-lifecycle.md) record ownership before startup, capture failed attempts, reconcile safe restarts and reserve cleanup before repository teardown. A read-only cleanup plan reports current owners and concrete blockers without authorizing deletion. Browser testing verifies isolated site origins before login.
+
 ## Install
 
 Requires Codex with native independent subagents, Python 3.9+, Git and macOS/Linux. Model preferences are non-blocking. Add the Git marketplace and install:

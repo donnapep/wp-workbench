@@ -301,6 +301,7 @@ class Ledger:
                  "development_reports": [], "review": None, "testing": None,
                  "proposal": None, "approval": None, "existing_pr": None, "events": [], "history": [],
                  "created": now(), "mode": mode, "configuration": config, "chat_id": spec.get("chat_id"),
+                 "runtime_protocol": 2,
                  "round_override": spec.get("round_override"), "budget": None,
                  "findings": [], "review_stages": {}, "round_history": [],
                  "verification_epoch": 0,
@@ -341,6 +342,8 @@ class Ledger:
 
     def guard(self, state):
         try:
+            require(not state.get("maintenance_operation"), "Finish runtime cleanup before further phase work")
+            self.no_provisioning_in_progress(state)
             require(self.checkout_claimed(state), "Checkout assignment released; explicitly recover before more phase work")
             for resource in self.mutable_resources(state):
                 if resource["kind"] != "worktree":
@@ -363,6 +366,7 @@ class Ledger:
                 "Confirm all roles idle and record the completion reason")
         self.evidence(state, report)
         require(self.checkout_claimed(state), "Checkout assignment already released")
+        self.runtime_coverage(state)
         state["checkout_assignment"] = {"status": "released", "session": session, "report": report,
                                          "reason": reason, "recorded": now()}
         for resource in state["resources"]:
@@ -370,6 +374,31 @@ class Ledger:
                 resource["access"] = "released"
         state["approval"] = None
         self.save(state, "completed invocation released checkout access; run and environment assignments preserved")
+
+    def runtime_coverage(self, state):
+        self.no_provisioning_in_progress(state)
+        if state.get("runtime_protocol", 1) < 2:
+            return
+        for resource in state["resources"]:
+            if resource["status"] != "active" or not (resource.get("runtime_type") == "docker" or
+                    resource["kind"] in ("environment", "docker", "docker-compose") or
+                    resource.get("runtime", {}).get("manifest") or resource.get("provisioning", {}).get("intent")):
+                continue
+            exemption = resource.get("runtime_exemption", {})
+            if exemption.get("reason") and exemption.get("kind") in ("external", "primary", "borrowed"):
+                require(exemption["kind"] == "external" or not resource["owned"],
+                        "Primary and borrowed runtime exemptions cannot claim ownership")
+                continue
+            runtime = resource.get("runtime", {})
+            require(runtime.get("manifest") and runtime.get("captured_run") == state["id"] and
+                    runtime.get("captured_candidate") == state["candidate"] and
+                    runtime.get("verification_epoch") == state.get("verification_epoch", 0) and
+                    runtime.get("captured_phase") in ("verified", "reviewed", "published"),
+                    "Refresh each Docker runtime inventory after final Testing before releasing the checkout")
+
+    def no_provisioning_in_progress(self, state):
+        require(not any(r.get("provisioning", {}).get("status") == "running" for r in state["resources"]),
+                "Repository runtime provisioning is in progress; capture its outcome before further work")
 
     def add_evidence(self, state, source, label):
         require(state.get("record_type") != "summary", "Compact summaries are immutable")
@@ -409,6 +438,7 @@ class Ledger:
 
     def candidate(self, state, sha, agent, report):
         require(state["phase"] == "development", "Only Development can submit a candidate now")
+        self.no_provisioning_in_progress(state)
         self.agent(state, "development", agent)
         for resource in self.mutable_resources(state):
             if resource["kind"] != "worktree":
@@ -801,6 +831,8 @@ class Ledger:
                                  "checkout_transfer": copy.deepcopy(request), "report": evidence})
 
     def recover(self, state, session, bindings, evidence, rebind=False, reconcile_candidate=False, checkout=None):
+        require(not state.get("maintenance_operation"), "Finish the recorded runtime cleanup before recovering work")
+        self.no_provisioning_in_progress(state)
         require(state["phase"] not in ("closed", "abandoned"), "Closed or abandoned runs cannot be recovered")
         require(session and session != state["session"], "Recovery requires a new coordinator session ID")
         self.evidence(state, evidence)
@@ -923,12 +955,16 @@ class Ledger:
                     "Environment has another active assignment; reconcile handoff before use or cleanup")
 
     def reuse_environment(self, state, value, report):
+        require(not state.get("maintenance_operation"), "Finish runtime cleanup before reusing an environment")
+        self.no_provisioning_in_progress(state)
         require(state["phase"] == "development" and state["candidate"] is None,
                 "Reuse environments before dispatching a fresh run")
         require(value.get("roles_idle") is True, "Confirm source and destination roles idle")
         chat = value.get("chat_id")
         require(chat and state.get("chat_id") == chat, "Environment reuse requires the same chat")
         source = self.load(value["from_run"])
+        require(not source.get("maintenance_operation"), "Source runtime cleanup is in progress; preserve its assignment")
+        self.no_provisioning_in_progress(source)
         require(source["id"] != state["id"] and source["phase"] in ("verified", "reviewed", "published"),
                 "Only a completed invocation can hand off its environment")
         require((source.get("chat_id") or value.get("source_chat_id")) == chat,
@@ -967,10 +1003,19 @@ class Ledger:
                 if old_manifest["checkout"] != state["checkout"] or observed_manifest:
                     require(observed_manifest, "Capture actual remounted runtime for the destination checkout")
                     require(observed_manifest.get("chat_id") == chat, "Runtime handoff belongs to another chat")
-                    inherited["runtime"]["manifest"] = environments.refresh(
-                        old_manifest, copy.deepcopy(observed_manifest), checkout=state["checkout"])
+                    if value.get("reconcile_generation"):
+                        require(value.get("runtime_observation"), "Provide a fresh Docker observation for handoff reconciliation")
+                        inherited["runtime"]["manifest"] = environments.reconcile_generation(
+                            old_manifest, copy.deepcopy(observed_manifest), value["runtime_observation"],
+                            checkout=state["checkout"])
+                    else:
+                        inherited["runtime"]["manifest"] = environments.refresh(
+                            old_manifest, copy.deepcopy(observed_manifest), checkout=state["checkout"])
                 inherited["runtime"]["owner_run"] = state["id"]
                 inherited["runtime"].pop("completion", None)
+                if source["checkout"] != state["checkout"]:
+                    # The old prospective intent remains in inheritance as evidence, not current setup.
+                    inherited.pop("provisioning", None)
             state["resources"].append(inherited)
             state["environment"] = copy.deepcopy(environment)
             # Save the destination claim first: interruption leaves two protected claims, never none.
@@ -1000,7 +1045,7 @@ class Ledger:
             for item in other["resources"]:
                 if item["status"] != "active":
                     continue
-                recorded = item.get("runtime", {}).get("manifest", {})
+                recorded = item.get("runtime", {}).get("manifest") or item.get("provisioning", {}).get("intent", {})
                 identifier = item["id"]
                 collision = (recorded.get("project") == manifest["project"] or
                              any(identifier == a or identifier.endswith(":" + a) or
@@ -1009,9 +1054,29 @@ class Ledger:
             require(not (self.checkout_claimed(other) and other.get("checkout") == manifest["checkout"]),
                     "A newer task claims the runtime's source checkout; preserve unfinished work")
 
-    def record_runtime(self, state, resource_id, manifest, report, refresh=False):
+    def plan_runtime(self, state, resource_id, intent, report):
+        require(state["phase"] in ("development", "testing_pending", "testing") and
+                not state.get("maintenance_operation"), "Provision only during active Development or Testing")
+        self.evidence(state, report)
+        environments.validate_intent(intent)
+        resource = self.runtime_resource(state, resource_id)
+        require(resource["owned"] and not resource.get("runtime"), "Only an owned new runtime may be provisioned")
+        require(intent["checkout"] == state["checkout"] and intent["chat_id"] == state.get("chat_id"),
+                "Provisioning intent must match the native chat and checkout")
+        require(not resource.get("provisioning"), "Provisioning already recorded; capture or reconcile that attempt")
+        checked = copy.deepcopy(state)
+        checked_resource = self.runtime_resource(checked, resource_id)
+        checked_resource["runtime"] = {"manifest": intent}
+        self.runtime_claims(checked, checked_resource)
+        resource.update(runtime_type="docker", provisioning={"intent": copy.deepcopy(intent), "report": report,
+                                                              "status": "planned", "recorded": now()})
+        self.save(state, "prospective runtime ownership recorded before repository provisioning")
+
+    def record_runtime(self, state, resource_id, manifest, report, refresh=False,
+                       generation_observation=None, roles_idle=False):
         require(state["phase"] not in ("closed", "abandoned", "paused", "blocked"),
                 "Cannot record runtime ownership in a protected or terminal task")
+        require(not state.get("maintenance_operation"), "Finish runtime cleanup before recording a new inventory")
         self.evidence(state, report)
         environments.validate(manifest)
         resource = self.runtime_resource(state, resource_id)
@@ -1022,15 +1087,31 @@ class Ledger:
         if prior:
             require(refresh and prior["owner_run"] == state["id"],
                     "Explicit refresh by current owner required; preserve original instance")
-            manifest = environments.refresh(prior["manifest"], copy.deepcopy(manifest))
+            if generation_observation is not None:
+                require(roles_idle is True, "Confirm idle roles before reconciling a recreated runtime generation")
+                manifest = environments.reconcile_generation(prior["manifest"], copy.deepcopy(manifest),
+                                                             generation_observation)
+            else:
+                manifest = environments.refresh(prior["manifest"], copy.deepcopy(manifest))
+        else:
+            require(generation_observation is None, "Record the initial runtime before reconciling generations")
+        provisioning = resource.get("provisioning")
+        if provisioning:
+            require(manifest.get("provisioning_intent") == provisioning["intent"]["instance"],
+                    "Initial inventory must bind its prospective provisioning intent")
         current = snapshot(state["checkout"])
         require(current["common"] == state["common"], "Runtime source repository changed")
         resource["runtime"] = {"manifest": copy.deepcopy(manifest), "owner_run": state["id"],
                                "repository_url": git(state["repository"], "remote", "get-url", "origin"),
-                               "report": report, "recorded": now()}
+                               "report": report, "recorded": now(), "captured_candidate": state["candidate"],
+                               "captured_run": state["id"],
+                               "verification_epoch": state.get("verification_epoch", 0), "captured_phase": state["phase"]}
+        resource["runtime_type"] = "docker"
         if prior:
             resource["runtime"]["history"] = [*prior.get("history", []), {k: v for k, v in prior.items() if k != "history"}]
         self.runtime_claims(state, resource)
+        if provisioning:
+            provisioning["status"] = "captured"
         self.save(state, "exact runtime inventory recorded independently from source changes")
 
     def complete_runtime(self, state, resource_id, fact, report, roles_idle):
@@ -1115,7 +1196,7 @@ class Ledger:
         resource["runtime"] = runtime
         self.save(state, "legacy runtime publication reconciled; original candidate and source history preserved")
 
-    def runtime_cleanup_guard(self, state, resource_id, report):
+    def runtime_cleanup_guard(self, state, resource_id, report, verify_publication=True):
         require(state["phase"] in ("verified", "reviewed", "published", "abandoned"),
                 "Preserve active, paused, blocked and approval-pending work")
         resource = self.runtime_resource(state, resource_id)
@@ -1140,19 +1221,20 @@ class Ledger:
                         proof["revision"] == completion.get("published_revision"),
                         "Reconciled publication changed; preserve unfinished work")
                 revision = proof["revision"]
-            self.completed_revision(state, completion["pr"], revision, runtime["repository_url"])
+            if verify_publication:
+                self.completed_revision(state, completion["pr"], revision, runtime["repository_url"])
         return runtime["manifest"]
 
     def runtime_cleanup(self, state, resource_id, report, check_only=False, residuals=False):
         manifest = self.runtime_cleanup_guard(state, resource_id, report)
         resource = self.runtime_resource(state, resource_id)
-        pending = environments.remaining(manifest, environments.observe())
+        pending = environments.remaining(manifest, environments.observe(context=manifest["context"]))
         if check_only:
             return pending
         if residuals:
             environments.remove_residuals(manifest)
         else:
-            environments.verify_absent(manifest, environments.observe())
+            environments.verify_absent(manifest, environments.observe(context=manifest["context"]))
         resource.update(status="retired", retirement_evidence=report, retired=now())
         self.save(state, "all recorded runtime resources absent; source checkout preserved")
         return {"retired": resource_id}
@@ -1278,8 +1360,7 @@ class Ledger:
         resource = next((r for r in state["resources"] if (r["kind"], r["id"]) == (kind, resource_id)), None)
         require(resource and resource["owned"] and resource["status"] == "active", "Only an active owned resource may be retired")
         if resource.get("runtime"):
-            self.runtime_cleanup(state, resource_id, report)
-            return
+            raise Stop("Use runtime-cleanup for recorded Docker runtimes; slow checks must run outside the ledger lock")
         require(not preserve_checkout or kind == "worktree", "Only a worktree can use --preserve-checkout")
         if kind == "worktree":
             require(preserve_checkout, "Use --preserve-checkout; native Codex owns worktree lifecycle")
@@ -1305,11 +1386,9 @@ class Ledger:
             require(not state["checkout_owned"] or any(r["owned"] and r.get("kind") == "worktree"
                     and r.get("id") == state["checkout"] and r.get("status") == "retired"
                     for r in state["resources"]), "Record retirement of the owned worktree before terminal completion")
-            require(all(not r["owned"] or (r["status"] == "retired" and r.get("retirement_evidence"))
-                        for r in state["resources"]), "Owned resources require actual retirement evidence")
             for resource in state["resources"]:
                 if resource["owned"]:
-                    self.evidence(state, resource["retirement_evidence"])
+                    self.completed_assignment(state, resource, retain_receipt=True)
                     if resource.get("archive_receipt"):
                         require(outcome == "merged", "Archived worktree requires merged terminal outcome")
                         self.evidence(state, resource["archive_receipt"]["archive_evidence"])
@@ -1322,6 +1401,67 @@ class Ledger:
         self.save(state, "run closed; candidate, cleanup evidence and recovery records preserved")
         if outcome is not None:
             self.prune(apply=True)
+
+    def completed_assignment(self, state, resource, retain_receipt=False):
+        if resource["status"] == "retired":
+            require(resource.get("retirement_evidence"), "Owned resources require actual retirement evidence")
+            self.evidence(state, resource["retirement_evidence"])
+            return
+        require(resource["status"] == "transferred", "Owned resources require actual retirement or handoff evidence")
+        handoff = resource.get("handoff", {})
+        expected = {"source_run": state["id"], "to_run": handoff.get("to_run"),
+                    "kind": resource["kind"], "id": resource["id"], "owned": resource["owned"]}
+        require(expected["to_run"] and expected["to_run"] != state["id"], "Transferred assignment needs a destination receipt")
+        if handoff.get("receipt_evidence"):
+            receipt = json.loads(self.evidence(state, handoff["receipt_evidence"]))
+            require(all(receipt.get(key) == value for key, value in expected.items()) and
+                    receipt.get("destination_evidence_sha256"), "Handoff receipt does not match the transferred assignment")
+            return
+        try:
+            target = self.load(expected["to_run"])
+            inherited = next((r for r in target.get("resources", [])
+                              if (r["kind"], r["id"]) == (resource["kind"], resource["id"])), None)
+            require(inherited and inherited["owned"] == resource["owned"] and
+                    inherited.get("inheritance", {}).get("from_run") == state["id"],
+                    "Destination assignment does not prove this handoff")
+            evidence = self.evidence(target, inherited["inheritance"]["report"])
+        except (OSError, KeyError, Stop) as exc:
+            raise Stop("Transferred assignment needs a valid destination receipt: " + str(exc))
+        if retain_receipt:
+            receipt = {**expected, "destination_evidence_sha256": hashlib.sha256(evidence).hexdigest(),
+                       "recorded": now()}
+            path = self.directory(state["id"]) / "files" / ("handoff-" + uuid.uuid4().hex + ".json")
+            atomic(path, receipt)
+            handoff["receipt_evidence"] = self.add_evidence(state, path, "completed environment handoff receipt")
+
+    def retained_runtime_references(self, directory):
+        def paths(value, legacy=False):
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    if key not in ("history", "handoff") and (legacy or key != "inheritance"):
+                        yield from paths(child, legacy)
+            elif isinstance(value, list):
+                for child in value:
+                    yield from paths(child, legacy)
+            elif isinstance(value, str):
+                if value.startswith("/"):
+                    yield Path(value).resolve()
+                elif ":/" in value and "://" not in value:
+                    yield Path(value.split(":", 1)[1]).resolve()
+                if legacy:
+                    # Older setup receipts can contain shell assignments or prose instead of path fields.
+                    for candidate in re.findall(r'''(/[^\s'";|<>]+)''', value):
+                        yield Path(candidate.rstrip(".,):")).resolve()
+        for _, other in self.claimed_runs():
+            active = [r for r in other.get("resources", []) if r.get("status") == "active"]
+            if not active:
+                continue
+            references = list(paths(other.get("environment", {})))
+            for resource in active:
+                references.extend(paths(resource, legacy=not resource.get("runtime", {}).get("manifest")))
+            for path in references:
+                require(path != directory and directory not in path.parents,
+                        "Retained run files are still referenced by an active runtime assignment")
 
     def retention_completion(self, state):
         require(state.get("schema") == 1 and state.get("phase") == "closed", "Protected or unknown run")
@@ -1346,8 +1486,7 @@ class Ledger:
             for resource in state["resources"]:
                 require(type(resource.get("owned")) is bool, "Unknown resource ownership")
                 if resource["owned"]:
-                    require(resource.get("status") == "retired", "Owned resources still active")
-                    self.evidence(state, resource["retirement_evidence"])
+                    self.completed_assignment(state, resource)
                     if resource.get("archive_receipt"):
                         require(terminal["outcome"] == "merged", "Archived worktree has no merged terminal outcome")
                         self.evidence(state, resource["archive_receipt"]["archive_evidence"])
@@ -1425,7 +1564,10 @@ class Ledger:
                 age = current - completed
                 if age < datetime.timedelta(days=30):
                     continue
+                self.retained_runtime_references(directory)
                 artifacts = self.linked_artifacts(state["id"])
+                for artifact in artifacts:
+                    self.retained_runtime_references(artifact)
                 action = "remove" if age >= datetime.timedelta(days=90) else "compact"
                 if (action == "compact" and not artifacts and state.get("record_type") == "summary" and
                         {item.name for item in directory.iterdir()} == {"state.json"}):
@@ -1458,7 +1600,7 @@ def parser():
     root = argparse.ArgumentParser(description=__doc__)
     subs = root.add_subparsers(dest="command", required=True)
     commands = {}
-    for command in ("init", "runs", "prune", "show", "packet", "review-stage", "evidence", "candidate", "begin", "result", "repair", "propose", "approve", "gate", "published", "revise", "pause", "resume", "abandon", "cleanup-check", "record-completed-pr", "release-completed-environment", "release-checkout", "recover", "resource", "reuse-environment", "record-runtime", "complete-runtime", "reconcile-runtime", "release-completed-borrow", "runtime-cleanup", "retire", "close"):
+    for command in ("init", "runs", "prune", "show", "packet", "review-stage", "evidence", "candidate", "begin", "result", "repair", "propose", "approve", "gate", "published", "revise", "pause", "resume", "abandon", "cleanup-check", "record-completed-pr", "release-completed-environment", "release-checkout", "recover", "resource", "reuse-environment", "plan-runtime", "provision-runtime", "capture-runtime", "record-runtime", "complete-runtime", "reconcile-runtime", "release-completed-borrow", "runtime-cleanup", "retire", "close"):
         sub = commands[command] = subs.add_parser(command)
         if command not in ("init", "runs", "prune"):
             sub.add_argument("--run", required=True)
@@ -1520,17 +1662,21 @@ def parser():
     commands["resource"].add_argument("--file", required=True)
     commands["reuse-environment"].add_argument("--file", required=True, help="Observed same-chat environment handoff JSON")
     commands["reuse-environment"].add_argument("--report", required=True)
-    for name in ("record-runtime", "complete-runtime", "reconcile-runtime", "release-completed-borrow", "runtime-cleanup"):
+    for name in ("plan-runtime", "provision-runtime", "capture-runtime", "record-runtime", "complete-runtime", "reconcile-runtime", "release-completed-borrow", "runtime-cleanup"):
         commands[name].add_argument("--id", required=True)
         commands[name].add_argument("--report", required=True)
-    for name in ("record-runtime", "complete-runtime", "reconcile-runtime", "release-completed-borrow"):
+    for name in ("plan-runtime", "provision-runtime", "record-runtime", "complete-runtime", "reconcile-runtime", "release-completed-borrow"):
         commands[name].add_argument("--file", required=True)
     commands["record-runtime"].add_argument("--refresh", action="store_true")
+    commands["capture-runtime"].add_argument("--reconcile-generation", action="store_true")
+    commands["capture-runtime"].add_argument("--confirm-idle-runtime", action="store_true")
     commands["complete-runtime"].add_argument("--confirm-idle-runtime", action="store_true")
     commands["reconcile-runtime"].add_argument("--confirm-completed-runtime", action="store_true")
     commands["release-completed-borrow"].add_argument("--confirm-completed-runtime", action="store_true")
     commands["runtime-cleanup"].add_argument("--check-only", action="store_true")
     commands["runtime-cleanup"].add_argument("--remove-residuals", action="store_true")
+    commands["runtime-cleanup"].add_argument("--reserve", action="store_true",
+                                            help="Reserve the completed runtime before repository-owned teardown")
     commands["retire"].add_argument("--kind", required=True)
     commands["retire"].add_argument("--id", required=True)
     commands["retire"].add_argument("--preserve-checkout", action="store_true")
@@ -1542,6 +1688,12 @@ def main(argv=None):
     args = parser().parse_args(argv)
     try:
         ledger = Ledger(args.state_root)
+        if args.command in ("provision-runtime", "capture-runtime", "runtime-cleanup"):
+            import lifecycle
+            operation = {"provision-runtime": lifecycle.provision, "capture-runtime": lifecycle.capture,
+                         "runtime-cleanup": lifecycle.cleanup}[args.command]
+            print(json.dumps(operation(ledger, args), indent=2, ensure_ascii=False))
+            return 0
         with ledger.locked():
             if args.command == "init":
                 result = ledger.init(read_json(args.spec), args.session)
@@ -1621,6 +1773,9 @@ def main(argv=None):
                 elif command == "record-runtime":
                     ledger.record_runtime(state, args.id, read_json(args.file), args.report, args.refresh)
                     result = {"resource": args.id, "runtime_recorded": True}
+                elif command == "plan-runtime":
+                    ledger.plan_runtime(state, args.id, read_json(args.file), args.report)
+                    result = {"resource": args.id, "runtime_planned": True}
                 elif command == "complete-runtime":
                     ledger.complete_runtime(state, args.id, read_json(args.file), args.report, args.confirm_idle_runtime)
                     result = {"resource": args.id, "runtime_complete": True}
