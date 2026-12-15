@@ -158,6 +158,44 @@ Work-on ends before PR preparation. For a later publishing request only, `propos
 
 Resources use `resource --file PRIVATE_JSON`: canonical globally distinguishable id, kind, explicit owned/mutable booleans and setup. Additional test environments need `additional_environment: true`, a reason and recorded candidate. Borrowed resources are never owned. See cleanup.md for `cleanup-check`, maintenance reconciliation, preserved worktree retirement, terminal close and 30/90-day retention.
 
+## Commit finalization
+
+Verification still uses exact local checkpoint commits. After passing final Review and Testing, organize unpublished task changes by behavior before the main-chat completion summary. Keep pre-existing commits at or before `initial.sha` unchanged. If history is already coherent or there are no changes, no grouping operation is needed. A later published-PR repair follows its existing branch/update gate instead.
+
+Observe every primary role, specialist and critic idle/stopped. Inspect commit/signing conventions and refresh relevant remote refs through the repository's normal authenticated Git procedure; do not infer unpublished status from stale remote-tracking refs. Record the grouping plan and any commit/branch/history-sensitive build or test behavior as private evidence. Start grouping with:
+
+```sh
+python3 -B "$PLUGIN_ROOT/scripts/pipeline.py" prepare-finalization --run "$RUN" --session "$SESSION" --branch "$FINAL_BRANCH" --report "$EVIDENCE_ID" --confirm-idle-roles
+```
+
+The new branch must not exist locally or in remote-tracking refs. The command refuses unfinished phases, standalone review, existing PRs/proposals, or checkpoint commits reachable from remote-tracking history. It saves the original verified SHA/tree, checkpoint branch, initial history boundary, report and verification epoch, then enters protected `finalizing`. It makes no Git changes. The original checkpoint branch must continue pointing to the verified commit; it retains original commit objects and phase evidence without a separate recovery snapshot or user-facing report.
+
+The coordinator builds new commits using a private temporary Git index (`GIT_INDEX_FILE`) and `git commit-tree`, following repository signing rules. Start the first logical commit from the recorded initial HEAD, not merely the PR base. Apply final changes by behavior; split hunks when multiple behaviors share a file and fold later repairs into the appropriate earlier group. Review the resulting diffs for coherent intermediate states. Keep the normal index and working files unchanged. Create and select only the prepared new branch at the resulting final commit in this same checkout. Never reset source, stash user work, update the checkpoint branch, force-push or move another worktree.
+
+Copy a finalization report with the observed tree comparison, history-dependency assessment and grouped diffs into ledger evidence. The completion JSON lists all new commits in order:
+
+```json
+{
+  "history_independent": true,
+  "commits": [
+    {"sha": "FULL_FIRST_FINAL_COMMIT_SHA", "behavior": "First cohesive behavior including its repairs"},
+    {"sha": "FULL_LAST_FINAL_COMMIT_SHA", "behavior": "Second cohesive behavior including its repairs"}
+  ]
+}
+```
+
+```sh
+python3 -B "$PLUGIN_ROOT/scripts/pipeline.py" finalize-commits --run "$RUN" --session "$SESSION" --file "$PRIVATE_GROUPS_JSON" --report "$FINALIZATION_EVIDENCE_ID" --confirm-idle-roles
+```
+
+Completion requires a clean checkout with unchanged Git identity, the prepared final branch, the original checkpoint branch untouched, a linear commit chain descending from the preserved initial HEAD, and an exact match of the full final Git tree with the verified tree. Every final commit needs its full SHA and behavior description. An empty list is valid only when final HEAD equals initial HEAD. It records the final SHA/branch and a separate equivalence receipt; Review/Testing reports, original candidate SHAs, specialist records, findings and budget remain unchanged. Final PR proposals and approvals bind to the final SHA. The receipt does not claim review of new messages or independent tests of intermediate commits.
+
+Set `history_independent: false` when relevant build/test behavior depends on history, commit IDs or branch names. The ledger archives original verification and the equivalence receipt, selects the final candidate, and requires fresh Review and Testing without changing the round budget. A changed Git tree is rejected outright and must return through normal Development/verification; never claim it equivalent.
+
+Pending grouping remains protected from checkout release, PR preparation and phase dispatch. A failed completion preserves files/branches and can be retried after the concrete mismatch is resolved. To stop grouping, preserve unexpected work, select the unchanged checkpoint branch, and use `cancel-finalization --run ID --session TOKEN --report EVIDENCE_ID --confirm-idle-roles`; this archives the cancelled plan and returns to the original verified candidate without changing or deleting any branch. Source repairs can then follow normal `revise`/`repair` transitions.
+
+A new coordinator can use ordinary `recover` with the same role bindings and live continuity evidence on either recorded branch when its tree still matches; human pause still requires an explicit resume. Finish or cancel grouping before checkout transfer or role replacement. After completion, later repairs archive the equivalence receipt and invalidate verification normally. Refresh Docker inventory for the final candidate before releasing the checkout. No commit grouping command pushes, publishes, archives a chat or removes a checkout.
+
 ## Recorded Docker runtimes
 
 Capture ownership after repository startup and after tests add services, before releasing the invocation checkout. Keep the private manifest/report in the run's `files/` directory:

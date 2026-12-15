@@ -341,6 +341,8 @@ class Ledger:
         raise Stop(message)
 
     def guard(self, state):
+        require(state.get("commit_finalization", {}).get("status") != "prepared",
+                "Finish prepared commit grouping before further phase work")
         try:
             require(not state.get("maintenance_operation"), "Finish runtime cleanup before further phase work")
             self.no_provisioning_in_progress(state)
@@ -434,6 +436,8 @@ class Ledger:
     def clear_validity(self, state):
         state["history"].append({key: copy.deepcopy(state[key])
                                  for key in ("candidate", "review", "testing", "proposal", "approval")})
+        if state.get("commit_finalization"):
+            state["history"][-1]["commit_finalization"] = state.pop("commit_finalization")
         state.update(review=None, testing=None, proposal=None, approval=None)
 
     def candidate(self, state, sha, agent, report):
@@ -502,9 +506,125 @@ class Ledger:
             state["phase"] = "reviewed"
         self.save(state, phase + " result: " + outcome)
 
+    def prepare_finalization(self, state, branch, report, roles_idle):
+        require(state.get("mode", "work-on") == "work-on" and state["phase"] == "verified",
+                "Commit grouping requires completed work-on Review and Testing")
+        require(roles_idle is True, "Confirm all primary roles, specialists and critic idle")
+        require(not state.get("existing_pr") and not state.get("proposal") and not state.get("approval"),
+                "Group commits before PR preparation or publication")
+        require(not state.get("commit_finalization"), "Commit grouping already prepared")
+        self.guard(state)
+        self.valid_result(state, "review")
+        self.valid_result(state, "testing")
+        self.evidence(state, report)
+        require(state["branch"] and branch != state["branch"], "Use a new final branch; preserve the checkpoint branch")
+        git(state["checkout"], "check-ref-format", "refs/heads/" + branch)
+        refs = git(state["checkout"], "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes").splitlines()
+        require("refs/heads/" + branch not in refs and not any(
+            ref.split("/", 3)[-1] == branch for ref in refs if ref.startswith("refs/remotes/")),
+                "Final branch already exists locally or in remote-tracking refs")
+        initial = state["initial"]["sha"]
+        git(state["checkout"], "merge-base", "--is-ancestor", initial, state["candidate"])
+        for sha in git(state["checkout"], "rev-list", initial + ".." + state["candidate"]).splitlines():
+            require(not git(state["checkout"], "for-each-ref", "--format=%(refname)",
+                            "--contains=" + sha, "refs/remotes"),
+                    "Task checkpoint commits are already published in remote-tracking history")
+        state["commit_finalization"] = {
+            "status": "prepared", "verified_candidate": state["candidate"],
+            "tree": git(state["checkout"], "rev-parse", state["candidate"] + "^{tree}"),
+            "protected_head": initial, "checkpoint_branch": state["branch"], "final_branch": branch,
+            "verification_epoch": state.get("verification_epoch", 0), "report": report, "prepared": now()}
+        state["phase"] = "finalizing"
+        self.save(state, "commit grouping prepared; checkpoint branch and exact verification preserved")
+
+    def finalization_snapshot(self, state):
+        record = state.get("commit_finalization", {})
+        require(record.get("status") == "prepared", "Prepare commit grouping first")
+        self.evidence(state, record["report"])
+        current = snapshot(state["checkout"])
+        require(current["common"] == state["common"] and not current["status"],
+                "Commit grouping requires the same clean checkout; preserve unexpected edits")
+        require(git(state["checkout"], "rev-parse", "refs/heads/" + record["checkpoint_branch"]) ==
+                record["verified_candidate"], "Preserve the original checkpoint branch and verified revision")
+        require(current["branch"] in (record["checkpoint_branch"], record["final_branch"]),
+                "Commit grouping changed to an unplanned branch")
+        if current["branch"] == record["checkpoint_branch"]:
+            require(current["sha"] == record["verified_candidate"], "Checkpoint HEAD changed")
+        require(git(state["checkout"], "rev-parse", current["sha"] + "^{tree}") == record["tree"],
+                "Final files differ from the reviewed and tested Git tree")
+        return current
+
+    def cancel_finalization(self, state, report, roles_idle):
+        require(state["phase"] == "finalizing" and roles_idle is True,
+                "Cancel only prepared grouping with all roles idle")
+        self.evidence(state, report)
+        current = self.finalization_snapshot(state)
+        record = state["commit_finalization"]
+        require(current["branch"] == record["checkpoint_branch"],
+                "Select the unchanged checkpoint branch before cancelling grouping")
+        record.update(status="cancelled", completion_report=report, finished=now())
+        state["history"].append({"commit_finalization": state.pop("commit_finalization")})
+        state["phase"] = "verified"
+        self.save(state, "commit grouping cancelled; source and all branches preserved")
+
+    def finalize_commits(self, state, plan, report, roles_idle):
+        require(state["phase"] == "finalizing", "Prepare commit grouping after verification first")
+        require(roles_idle is True, "Confirm all primary roles, specialists and critic idle")
+        self.no_provisioning_in_progress(state)
+        require(self.checkout_claimed(state), "Checkout assignment released")
+        for resource in self.mutable_resources(state):
+            if resource["kind"] != "worktree":
+                self.environment_unshared(state, resource)
+        self.valid_result(state, "review")
+        self.valid_result(state, "testing")
+        self.evidence(state, report)
+        current = self.finalization_snapshot(state)
+        record = state["commit_finalization"]
+        require(current["branch"] == record["final_branch"], "Select the prepared final branch")
+        require(isinstance(plan.get("history_independent"), bool),
+                "Record whether build and test behavior is independent of commit history")
+        groups = plan.get("commits")
+        require(isinstance(groups, list), "List the final commits and their behavior groups")
+        git(state["checkout"], "merge-base", "--is-ancestor", record["protected_head"], current["sha"])
+        commits = git(state["checkout"], "rev-list", "--reverse", record["protected_head"] + ".." + current["sha"]).splitlines()
+        require(len(groups) == len(commits), "Describe every final commit once, in history order")
+        parent = record["protected_head"]
+        for sha, group in zip(commits, groups):
+            require(isinstance(group, dict) and group.get("sha") == sha and
+                    isinstance(group.get("behavior"), str) and group["behavior"].strip(),
+                    "Each final commit requires its exact SHA and behavior description")
+            require(git(state["checkout"], "show", "-s", "--format=%P", sha) == parent,
+                    "Final commits must form a linear history after the preserved initial HEAD")
+            parent = sha
+        require(parent == current["sha"], "Final commit chain does not match HEAD")
+        record.update(status="complete", final_candidate=current["sha"], commits=copy.deepcopy(groups),
+                      history_independent=plan["history_independent"], completion_report=report, finished=now())
+        if not plan["history_independent"]:
+            self.clear_validity(state)
+            stages = state["review_stages"].pop(current["sha"], None)
+            if stages:
+                state["history"].append({"review_stages": {current["sha"]: stages},
+                                         "reason": "History-sensitive commit finalization requires fresh verification"})
+            state["verification_epoch"] = state.get("verification_epoch", 0) + 1
+        state.update(candidate=current["sha"], branch=current["branch"],
+                     phase="verified" if plan["history_independent"] else "review_pending", proposal=None, approval=None)
+        self.save(state, "logical commits finalized; original verification retained without relabeling")
+
     def valid_result(self, state, phase):
         record = state.get(phase)
-        require(record and record["candidate"] == state["candidate"] and record["outcome"] == "pass",
+        finalization = state.get("commit_finalization", {})
+        expected = state["candidate"]
+        if finalization.get("status") == "complete":
+            require(finalization["final_candidate"] == expected and
+                    finalization["verification_epoch"] == state.get("verification_epoch", 0) and
+                    finalization.get("history_independent") is True,
+                    "Commit finalization belongs to a different verification context")
+            require(git(state["checkout"], "rev-parse", expected + "^{tree}") ==
+                    git(state["checkout"], "rev-parse", finalization["verified_candidate"] + "^{tree}") ==
+                    finalization["tree"], "Final commit tree no longer matches verified source")
+            self.evidence(state, finalization["completion_report"])
+            expected = finalization["verified_candidate"]
+        require(record and record["candidate"] == expected and record["outcome"] == "pass",
                 phase + " has not passed for the exact candidate")
         require(record["agent"] == state["roles"][phase]["id"], "Verification uses an obsolete role binding")
         require(record.get("before") == record.get("after"), "Verification source snapshots differ")
@@ -715,7 +835,9 @@ class Ledger:
     def resume(self, state, message, reference, explicit):
         require(state["phase"] == "paused", "Run is not paused")
         require(explicit and message.strip() and reference.strip(), "Direct human resume request evidence required")
-        if state["paused_phase"] == "development":
+        if state["paused_phase"] == "finalizing":
+            self.finalization_snapshot(state)
+        elif state["paused_phase"] == "development":
             current = snapshot(state["checkout"])
             require(self.checkout_claimed(state) and current["common"] == state["common"],
                     "Development checkout assignment or Git identity changed")
@@ -844,6 +966,10 @@ class Ledger:
         try:
             validate_roles(bindings.get("roles", {}), bindings.get("coordinator", {}), state["policy"], state.get("mode", "work-on"))
             self.capabilities(bindings.get("capabilities", {}), state["policy"])
+            if active_phase == "finalizing":
+                require(not rebind and not checkout and not reconcile_candidate,
+                        "Finish prepared commit grouping before replacing roles or transferring the checkout")
+                self.finalization_snapshot(state)
             old = {key: value["id"] for key, value in state["roles"].items()}
             new = {key: value["id"] for key, value in bindings["roles"].items()}
             require(state.get("blocker") != "Absolute ceiling of 15 candidate rounds reached",
@@ -884,8 +1010,9 @@ class Ledger:
                 expected = state["candidate"] or state["initial"]["sha"]
                 require(current["common"] == state["common"] and not current["status"],
                         "Cannot recover a dirty checkout or changed Git identity; preserve work and record a Development checkpoint")
-                require(current["sha"] == expected, "Stale candidate: checkout HEAD changed")
-                require(checkout or not state["candidate"] or current["branch"] == state["branch"], "Candidate branch changed")
+                if active_phase != "finalizing":
+                    require(current["sha"] == expected, "Stale candidate: checkout HEAD changed")
+                    require(checkout or not state["candidate"] or current["branch"] == state["branch"], "Candidate branch changed")
             if checkout:
                 state["branch"] = current["branch"] if state["candidate"] else None
             restart = rebind or bool(checkout)
@@ -1546,6 +1673,8 @@ class Ledger:
                 "checks": {phase: {"outcome": (state.get(phase) or {}).get("outcome"),
                                    "candidate": (state.get(phase) or {}).get("candidate")}
                            for phase in ("review", "testing")},
+                "commit_finalization": {key: state.get("commit_finalization", {}).get(key)
+                                        for key in ("status", "verified_candidate", "final_candidate", "tree")},
                 "cleanup": [{"kind": short(r.get("kind")), "id": short(r.get("id")),
                              "checkout_preserved": r.get("checkout_preserved", False),
                              "snapshot_reference": (r.get("archive_receipt") or {}).get("snapshot_reference"),
@@ -1600,7 +1729,7 @@ def parser():
     root = argparse.ArgumentParser(description=__doc__)
     subs = root.add_subparsers(dest="command", required=True)
     commands = {}
-    for command in ("init", "runs", "prune", "show", "packet", "review-stage", "evidence", "candidate", "begin", "result", "repair", "propose", "approve", "gate", "published", "revise", "pause", "resume", "abandon", "cleanup-check", "record-completed-pr", "release-completed-environment", "release-checkout", "recover", "resource", "reuse-environment", "plan-runtime", "provision-runtime", "capture-runtime", "record-runtime", "complete-runtime", "reconcile-runtime", "release-completed-borrow", "runtime-cleanup", "retire", "close"):
+    for command in ("init", "runs", "prune", "show", "packet", "review-stage", "evidence", "candidate", "begin", "result", "repair", "prepare-finalization", "finalize-commits", "cancel-finalization", "propose", "approve", "gate", "published", "revise", "pause", "resume", "abandon", "cleanup-check", "record-completed-pr", "release-completed-environment", "release-checkout", "recover", "resource", "reuse-environment", "plan-runtime", "provision-runtime", "capture-runtime", "record-runtime", "complete-runtime", "reconcile-runtime", "release-completed-borrow", "runtime-cleanup", "retire", "close"):
         sub = commands[command] = subs.add_parser(command)
         if command not in ("init", "runs", "prune"):
             sub.add_argument("--run", required=True)
@@ -1639,6 +1768,11 @@ def parser():
     commands["evidence"].add_argument("--file", required=True)
     commands["evidence"].add_argument("--label", required=True)
     commands["propose"].add_argument("--file", required=True, help="PR title/body/metadata JSON")
+    commands["prepare-finalization"].add_argument("--branch", required=True, help="New final branch; preserve checkpoint branch")
+    commands["finalize-commits"].add_argument("--file", required=True, help="Final commit groups and history-dependency assessment JSON")
+    for command in ("prepare-finalization", "finalize-commits", "cancel-finalization"):
+        commands[command].add_argument("--report", required=True)
+        commands[command].add_argument("--confirm-idle-roles", action="store_true")
     commands["approve"].add_argument("--digest", required=True)
     commands["approve"].add_argument("--message-file", required=True)
     commands["approve"].add_argument("--reference", required=True)
@@ -1726,6 +1860,15 @@ def main(argv=None):
                     result = state
                 elif command == "repair":
                     ledger.repair(state, args.agent, args.report)
+                    result = state
+                elif command == "prepare-finalization":
+                    ledger.prepare_finalization(state, args.branch, args.report, args.confirm_idle_roles)
+                    result = state
+                elif command == "finalize-commits":
+                    ledger.finalize_commits(state, read_json(args.file), args.report, args.confirm_idle_roles)
+                    result = state
+                elif command == "cancel-finalization":
+                    ledger.cancel_finalization(state, args.report, args.confirm_idle_roles)
                     result = state
                 elif command == "propose":
                     result = {"proposal_digest": ledger.propose(state, read_json(args.file))}

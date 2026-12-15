@@ -7,6 +7,8 @@ A self-contained Codex plugin for WordPress plugin development, specialist revie
 
 Repository conventions own names, documentation, supported versions, test commands and environments. Review inspects source without editing. Development alone edits candidate source. Testing can change application fixtures. Every verification binds the exact candidate before and after.
 
+Development and repairs use local checkpoint commits. Once all roles finish, the coordinator groups the final commits by behavior and folds repairs into the relevant changes. Finalization preserves the original verification records and requires an identical Git tree; history-sensitive checks run again on the final revision. Nothing is pushed automatically.
+
 New work-on runs in the same chat reuse its existing compatible Docker environment and data. The ledger hands off the environment assignment between completed and fresh runs; starting the skill again does not require another stack.
 
 [Docker lifecycle operations](plugins/wp-workbench/references/runtime-lifecycle.md) record ownership before startup, capture failed attempts, reconcile safe restarts and reserve cleanup before repository teardown. A read-only cleanup plan reports current owners and concrete blockers without authorizing deletion. Browser testing verifies isolated site origins before login.
