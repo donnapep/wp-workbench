@@ -692,6 +692,7 @@ class Ledger:
                   "base": state["base"], "candidate": state["candidate"],
                   "verification_epoch": state.get("verification_epoch", 0),
                   "repository_instructions": state["repository_testing"]["instructions"],
+                  "test_writing_guidance": str(PLUGIN_ROOT / "references" / "test-writing.md"),
                   "plugin_root": str(PLUGIN_ROOT),
                   "output_directory": str(self.directory(state["id"]) / "files"),
                   "settings": state["configuration"]["models"][role],
