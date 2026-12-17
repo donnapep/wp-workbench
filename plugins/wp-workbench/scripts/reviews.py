@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sys
 
 POOL = Path(__file__).resolve().parents[1] / "reviewers/catalog.json"
 SEVERITIES = ("P0", "P1", "P2", "P3")
@@ -173,3 +174,18 @@ def finalize(review, packet):
         raise ValueError("Resolve critic concerns against code before finalizing")
     review["final"] = packet
     return final
+
+
+if __name__ == "__main__":
+    # Constrained review uses the same planner without opening a ledger.
+    try:
+        request = json.load(sys.stdin)
+        if not isinstance(request, dict):
+            raise ValueError("Expected a JSON object")
+        paths = request.get("paths")
+        if not isinstance(paths, list) or not all(isinstance(path, str) and path for path in paths):
+            raise ValueError("Expected paths to be an array of nonempty strings")
+        json.dump(plan(paths, request.get("judgments")), sys.stdout, indent=2)
+        print()
+    except (ValueError, TypeError, AttributeError) as error:
+        sys.exit(str(error))

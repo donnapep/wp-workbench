@@ -66,6 +66,20 @@ class SpecialistTests(unittest.TestCase):
     def stamp(self, seconds=0):
         return (self.at + datetime.timedelta(seconds=seconds)).isoformat()
 
+    def test_constrained_review_uses_ledger_specialist_selection(self):
+        paths = ["includes/old.php", "src/new-editor.tsx", "package.json"]
+        judgments = {
+            "privacy": {"selected": True, "reason": "The new editor reads student data."}
+        }
+        with tempfile.TemporaryDirectory() as checkout:
+            result = subprocess.run(
+                [sys.executable, "-B", str(Path(reviews.__file__).resolve())],
+                input=json.dumps({"paths": paths, "judgments": judgments}),
+                capture_output=True, text=True, check=True, cwd=checkout,
+            )
+            self.assertEqual(json.loads(result.stdout), reviews.plan(paths, judgments))
+            self.assertEqual(list(Path(checkout).iterdir()), [])
+
     def test_selection_judgment_and_mechanically_distinct_causes(self):
         # PHP/UI/tooling signals and reasoned overrides must retain full selection coverage.
         self.assertTrue(self.decisions["wordpress-architecture"]["selected"])
