@@ -106,7 +106,7 @@ def validate_intent(intent):
 
 
 def provisioning_intent(observed, project, home, checkout, chat_id, runtime_directories,
-                        compose_files=(), mounts=None, artifact=None):
+                        compose_files=(), mounts=None, artifact=None, additional_environment=None):
     home, checkout = canonical(home), canonical(checkout)
     require(chat_id and project and project not in ("bridge", "host", "none"), "Exact project and originating chat required")
     require(Path(home).is_dir() and not Path(checkout).is_relative_to(home),
@@ -127,6 +127,8 @@ def provisioning_intent(observed, project, home, checkout, chat_id, runtime_dire
              "compose_files": sorted({canonical(f) for f in compose_files}), "mounts": expected_mounts}
     if artifact:
         value["source_artifact"] = artifact
+    if additional_environment is not None:
+        value["additional_environment"] = copy.deepcopy(additional_environment)
     value = sealed(value)
     validate_intent(value)
     return value

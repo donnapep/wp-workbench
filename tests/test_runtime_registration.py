@@ -78,6 +78,52 @@ class RuntimeRegistrationTests(unittest.TestCase):
         self.assertEqual(runtime["history"][0]["manifest"]["networks"], self.manifest["networks"])
         self.assertEqual(runtime["manifest"]["volumes"], self.manifest["volumes"])
 
+    def test_testing_or_repairs_cannot_reserve_a_second_stack_without_a_task_reason(self):
+        f = self.fixture
+        f.call("record_runtime", "fixture", self.manifest, f.eid)
+        f.call("add_resource", {"kind": "environment", "id": "extra", "owned": True,
+                                "mutable": True, "setup": "Proposed separate test stack"})
+        home = f.root / "extra-home"
+        home.mkdir()
+        empty = {**self.observed, "containers": [], "volumes": [], "networks": []}
+        intent = environments.provisioning_intent(empty, "extra", str(home), str(f.repo),
+                                                  "native-chat-a", [str(home / "runtime")])
+        before = (f.ledger.directory(f.state["id"]) / "state.json").read_bytes()
+        with self.assertRaisesRegex(fixtures.p.Stop, "Reuse the existing same-chat environment"):
+            f.call("plan_runtime", "extra", intent, f.eid)
+        self.assertEqual((f.ledger.directory(f.state["id"]) / "state.json").read_bytes(), before)
+        self.assertNotIn("provisioning", f.state["resources"][1])
+
+        baseline = environments.provisioning_intent(
+            empty, "extra", str(home), str(f.repo), "native-chat-a", [str(home / "runtime")],
+            additional_environment={"kind": "clean_baseline", "reason": "Compare untouched base fixtures"})
+        f.call("plan_runtime", "extra", baseline, f.eid)
+        planned = f.ledger.load(f.state["id"])["resources"][1]["provisioning"]
+        self.assertEqual(planned["intent"]["additional_environment"]["kind"], "clean_baseline")
+        self.assertEqual(planned["existing_chat_environments"],
+                         [{"run": f.state["id"], "resource": "fixture"}])
+
+    def test_new_same_chat_run_must_handoff_its_predecessors_environment(self):
+        f = self.fixture
+        f.call("record_runtime", "fixture", self.manifest, f.eid)
+        f.verified()
+        f.call("record_runtime", "fixture", self.manifest, f.eid, refresh=True)
+        f.call("release_checkout", "coordinator", f.eid, True, "Finished source work")
+        checkout = f.linked_checkout()
+        home = f.root / "new-run-home"
+        home.mkdir()
+        empty = {**self.observed, "containers": [], "volumes": [], "networks": []}
+        intent = environments.provisioning_intent(empty, "new-run", str(home), str(checkout),
+                                                  "native-chat-a", [str(home / "runtime")])
+        with f.ledger.locked():
+            target = f.ledger.init({**f.make_spec(checkout), "chat_id": "native-chat-a"}, "next-session")
+            report = f.ledger.add_evidence(target, f.report_file, "New invocation")
+            f.ledger.add_resource(target, {"kind": "environment", "id": "new-run", "owned": True,
+                                          "mutable": True, "setup": "Duplicate same-chat stack"})
+            with self.assertRaisesRegex(fixtures.p.Stop, "Reuse the existing same-chat environment"):
+                f.ledger.plan_runtime(target, "new-run", intent, report)
+        self.assertEqual(f.ledger.load(f.state["id"])["resources"][0]["status"], "active")
+
     def test_linked_checkout_handoff_can_reconcile_a_legitimate_restart(self):
         # A normal remount plus recreated network must not force a duplicate environment for the next task.
         f = self.fixture

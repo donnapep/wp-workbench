@@ -13,6 +13,8 @@ This procedure applies to the explicitly invoked work-on entrypoint, including a
 
 ## Environment reuse in the same chat
 
+Reuse applies across Development, Review, Testing and all repair rounds, not only across separate invocations. Each role receives the same exact environment setup and verifies the intended checkout is served. On Docker network allocation failure, use [cleanup-first recovery](runtime-lifecycle.md#network-allocation-failure); another project or arbitrary subnet is not automatic recovery.
+
 Before any Docker setup, inspect prior runs from this native chat and the repository's environment registry, saved configuration and actual Docker project/mounts. Reuse the existing compatible environment for each new invocation. Retain its exact Compose project name, configuration/registry paths, volumes, URLs and fixture data; do not derive a new stack name from a run ID, role, turn or task. If the stack is stopped, start that same project using repository tooling. A new run still gets fresh roles, acceptance criteria and budget.
 
 After the previous invocation completes and releases its checkout, initialize the new run without claiming its still-assigned environment. Before dispatching roles, use `reuse-environment` as described in ledger.md to hand off the assignment. Confirm all source and destination roles idle and verify actual mounts and compatibility with the selected checkout. Preserve ownership: an owned environment stays owned and a borrowed environment stays borrowed. Carry factual setup/fixtures into the new role packets; previous test results do not verify the new candidate.

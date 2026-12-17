@@ -233,7 +233,8 @@ def provision(ledger, args):
         observed = environments.observe(context=value.get("context"))
         intent = environments.provisioning_intent(
             observed, value["project"], value["home"], state["checkout"], state.get("chat_id"),
-            value["runtime_directories"], value.get("compose_files", ()), value.get("mounts"), value.get("artifact"))
+            value["runtime_directories"], value.get("compose_files", ()), value.get("mounts"), value.get("artifact"),
+            value.get("additional_environment"))
     command, environment, timeout = command_configuration(value, intent["context"])
     matching_environment(environment, intent)
     log = ledger.directory(state["id"]) / "files" / f"provision-{uuid.uuid4().hex}.log"

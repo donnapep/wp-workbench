@@ -1196,8 +1196,28 @@ class Ledger:
         checked_resource = self.runtime_resource(checked, resource_id)
         checked_resource["runtime"] = {"manifest": intent}
         self.runtime_claims(checked, checked_resource)
+        # A new project name must not bypass an existing same-chat environment lease.
+        existing = []
+        for root, other in self.claimed_runs():
+            if other.get("chat_id") != state.get("chat_id"):
+                continue
+            for item in other["resources"]:
+                if root == self.root and other["id"] == state["id"] and item["id"] == resource_id:
+                    continue
+                if item["status"] == "active" and (item.get("runtime") or item.get("provisioning") or
+                        item.get("runtime_type") == "docker" or
+                        item["kind"] in ("environment", "application", "application-environment")):
+                    existing.append({"run": other["id"], "resource": item["id"]})
+        if existing:
+            reason = intent.get("additional_environment")
+            require(isinstance(reason, dict) and reason.get("kind") in
+                    ("task_incompatibility", "clean_baseline") and
+                    isinstance(reason.get("reason"), str) and reason["reason"].strip(),
+                    "Reuse the existing same-chat environment; an additional stack requires recorded "
+                    "task_incompatibility or clean_baseline evidence, not a new role, repair or subnet")
         resource.update(runtime_type="docker", provisioning={"intent": copy.deepcopy(intent), "report": report,
-                                                              "status": "planned", "recorded": now()})
+                                                              "status": "planned", "recorded": now(),
+                                                              "existing_chat_environments": existing})
         self.save(state, "prospective runtime ownership recorded before repository provisioning")
 
     def record_runtime(self, state, resource_id, manifest, report, refresh=False,

@@ -198,6 +198,8 @@ A new coordinator can use ordinary `recover` with the same role bindings and liv
 
 ## Recorded Docker runtimes
 
+New stacks use the prospective operations in [Reliable Docker lifecycle](runtime-lifecycle.md) before repository startup. `plan-runtime` and `provision-runtime` reject a second same-chat application environment unless its sealed intent/private recipe includes `additional_environment`, for example `{"kind": "clean_baseline", "reason": "Compare the unchanged base with separate fixture data"}`. The allowed kinds are `clean_baseline` and `task_incompatibility`; the setup report must support that reason. Check repository registries as well as ledger assignments. An existing compatible environment uses `reuse-environment`, including across roles and repairs. Network exhaustion is not an exception reason and does not authorize cleanup of unfinished work.
+
 Capture ownership after repository startup and after tests add services, before releasing the invocation checkout. Keep the private manifest/report in the run's `files/` directory:
 
 ```sh

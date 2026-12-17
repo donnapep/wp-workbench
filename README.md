@@ -11,6 +11,8 @@ Development and repairs use local checkpoint commits. Once all roles finish, the
 
 New work-on runs in the same chat reuse its existing compatible Docker environment and data. The ledger hands off the environment assignment between completed and fresh runs; starting the skill again does not require another stack.
 
+Development, Review, Testing and repairs share that stack. New provisioning with an existing same-chat assignment requires a recorded task incompatibility or clean-baseline reason. Network allocation failures trigger guarded cleanup checks and a retry of the same environment, rather than automatically creating another project or dedicated subnet. Independent daily cleanup is recommended; chats, worktrees and unfinished work stay protected.
+
 [Docker lifecycle operations](plugins/wp-workbench/references/runtime-lifecycle.md) record ownership before startup, capture failed attempts, reconcile safe restarts and reserve cleanup before repository teardown. A read-only cleanup plan reports current owners and concrete blockers without authorizing deletion. Browser testing verifies isolated site origins before login.
 
 ## Install
