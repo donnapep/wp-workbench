@@ -58,3 +58,10 @@ After actual task completion, copy evidence, validate current owner/borrowers, n
 Only current ownership authorizes runtime cleanup. A transferred source assignment can complete with a validated durable handoff receipt, without claiming the real environment was deleted. Retention preserves any predecessor files still referenced by an active owner, including inherited legacy setup paths. Keep new runtime homes outside run evidence directories when practical.
 
 The independent Dependabot registry reserves each real environment instance using `register --planned` before startup, then activates that same instance after startup. Multiple instances of one PR remain distinct; ambiguous retirement requires the exact record ID. Never overwrite an active instance or manufacture an owner for an unclaimed stack.
+
+Repository setup must retain a generated private admin password per environment.
+After startup or test-fixture reset, use its credential status/update tooling to
+verify that login helpers read the retained credential instead of a weak default.
+Keep credentials outside the checkout and web root; never put passwords in ledger
+records, role packets, shell arguments or logs. Reuse transfers the credential
+location/ownership as factual setup, never a plaintext password.
