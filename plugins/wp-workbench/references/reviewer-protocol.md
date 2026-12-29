@@ -4,6 +4,8 @@ Read repository instructions and the selected domain guidance. All reviewers ins
 
 ## Shared reviewer selection
 
+In both review modes, apply the [coding standards guide](coding-standards.md) to the changed code.
+
 Standalone review and work-on Review use the same planner, `scripts/reviews.py`, and the same `reviewers/catalog.json`. The planner selects baseline specialists and matches each changed path against the catalog's domain signals. The lead inspects the requirements and full diff, then supplies reasoned judgments when filenames miss a required domain or suggest one that is inapplicable. Include deleted paths and both sides of renames, matching the ledger's diff with rename detection disabled. The plan gives every catalog entry a selection or skip reason and its guidance file. Required coverage cannot be skipped to fit available agent capacity.
 
 For the full workflow, record the plan with `review-stage --action plan`, which supplies the exact base/candidate paths and accepts the lead's `judgments`. In constrained standalone review, run `python3 -B "$PLUGIN_ROOT/scripts/reviews.py"` with a JSON object on stdin containing `paths` from the verified diff and optional `judgments`. Each judgment maps a catalog name to an object with boolean `selected` and a written `reason`. The command returns the same decisions as JSON on stdout without writing a ledger record. The single reviewer applies each selected specialist's guidance directly and reports selection and actual coverage in chat.

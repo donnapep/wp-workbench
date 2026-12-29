@@ -2,6 +2,8 @@
 
 Read [the shared protocol](../references/reviewer-protocol.md) first.
 
+For GitHub Actions changes, check workflow syntax, permissions and handling of untrusted inputs. See the [coding standards guide](../references/coding-standards.md).
+
 Read configured tool/runtime versions before judging flags, APIs, package resolutions or config schemas. Inspect CI working directories, release inclusion/exclusion and install/build assumptions. Check clean-install behavior and generated assets against repository policy. Verify current official documentation when source is unavailable. Do not treat a familiar project's command names as universal.
 
 Return the exact candidate, actual checks, limitations, and findings in the shared schema. Do not edit source, run tests, use a browser, modify application fixtures, publish, or delegate further.
