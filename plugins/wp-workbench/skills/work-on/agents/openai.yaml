@@ -1,5 +1,5 @@
 interface:
-  display_name: "Work on a WordPress plugin"
+  display_name: "Work on"
   short_description: "Develop, review and test with independent roles"
   default_prompt: "Use $wp-workbench:work-on for the supplied task."
 policy:

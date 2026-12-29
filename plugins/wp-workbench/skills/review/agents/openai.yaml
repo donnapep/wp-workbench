@@ -1,5 +1,5 @@
 interface:
-  display_name: "Review a WordPress plugin"
+  display_name: "Review"
   short_description: "Review a branch or PR without automatic repairs"
   default_prompt: "Use $wp-workbench:review for the selected branch or PR."
 policy:
